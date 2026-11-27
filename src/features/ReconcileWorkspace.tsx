@@ -6,6 +6,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Table2,
+  X,
 } from "lucide-react";
 import type {
   ColumnMeta,
@@ -102,9 +103,15 @@ export const ReconcileWorkspace: React.FC<ReconcileWorkspaceProps> = ({
     if (typeof appliedPreset.tolerance === "number") setTolerance(appliedPreset.tolerance);
   }, [appliedPreset]);
 
+  const prevDefaultMainPathRef = useRef<string | null>(defaultMainFile?.path ?? null);
+
   useEffect(() => {
-    if (!mainFile && defaultMainFile) {
-      setMainFile(defaultMainFile);
+    const nextPath = defaultMainFile?.path ?? null;
+    if (nextPath !== prevDefaultMainPathRef.current) {
+      prevDefaultMainPathRef.current = nextPath;
+      if (defaultMainFile && !mainFile) {
+        setMainFile(defaultMainFile);
+      }
     }
   }, [defaultMainFile, mainFile]);
 
@@ -174,6 +181,22 @@ export const ReconcileWorkspace: React.FC<ReconcileWorkspaceProps> = ({
     } catch (err) {
       onNotify(String(err), true);
     }
+  };
+
+  const clearSlot = (slot: "main" | "secondary") => {
+    if (slot === "main") {
+      setMainFile(null);
+      setMainKey("");
+      setMainAmtCol("");
+    } else {
+      setSecFile(null);
+      setSecKey("");
+      setSecAmtCol("");
+      setSecFilterCol("");
+      setAppendCols([]);
+    }
+    setSummary(null);
+    setResult(null);
   };
 
   const buildConfig = (): ReconcileConfig => ({
@@ -330,14 +353,27 @@ export const ReconcileWorkspace: React.FC<ReconcileWorkspaceProps> = ({
           )}
         </div>
       </div>
-      <button
-        type="button"
-        onClick={() => void pickForSlot(slot)}
-        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] lg:bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[12px] font-medium shrink-0 cursor-pointer"
-      >
-        <FolderOpen className="w-3.5 h-3.5" />
-        <span>{data ? "更换" : "选择"}</span>
-      </button>
+      <div className="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          onClick={() => void pickForSlot(slot)}
+          className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] lg:bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[12px] font-medium shrink-0 cursor-pointer"
+        >
+          <FolderOpen className="w-3.5 h-3.5" />
+          <span>{data ? "更换" : "选择"}</span>
+        </button>
+        {data && (
+          <button
+            type="button"
+            onClick={() => clearSlot(slot)}
+            title={`清除${slot === "main" ? "主表" : "副表"}`}
+            aria-label={`清除${slot === "main" ? "主表" : "副表"}`}
+            className="inline-flex items-center justify-center h-8 w-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] lg:bg-[var(--bg-surface)] hover:bg-rose-500/10 hover:border-rose-500/30 text-[var(--text-muted)] hover:text-rose-500 transition-colors shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
     </div>
   ));
 

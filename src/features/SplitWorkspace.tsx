@@ -42,6 +42,7 @@ interface SplitWorkspaceProps {
   loading: boolean;
   appliedPreset?: Record<string, unknown> | null;
   onPickFile: () => void;
+  onClearFile: () => void;
   onChangeInputOptions: (patch: Partial<InputOptions>) => void;
   onSavePreset: (name: string, config: Record<string, unknown>) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -54,6 +55,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
   loading,
   appliedPreset,
   onPickFile,
+  onClearFile,
   onChangeInputOptions,
   onSavePreset,
   onNotify,
@@ -144,6 +146,11 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
     const dCol = columns.find((c) => c.inferredType === "date");
     return dCol?.name ?? columns[0]?.name ?? "";
   }, [dateColumn, columns]);
+
+  // Reset result & exact dry-run when file changes or is cleared
+  useEffect(() => {
+    setResult(null);
+  }, [file?.path]);
 
   // Reset exact dry-run when config or file changes
   useEffect(() => {
@@ -393,6 +400,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
         loading={loading}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
+        onClearFile={onClearFile}
       />
 
       {/* Mobile Segmented Switcher (< lg) */}

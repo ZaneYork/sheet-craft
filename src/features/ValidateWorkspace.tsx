@@ -48,6 +48,7 @@ interface ValidateWorkspaceProps {
   loading: boolean;
   appliedPreset?: Record<string, unknown> | null;
   onPickFile: () => void;
+  onClearFile: () => void;
   onChangeInputOptions: (patch: Partial<InputOptions>) => void;
   onSavePreset: (name: string, config: Record<string, unknown>) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -60,6 +61,7 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
   loading,
   appliedPreset,
   onPickFile,
+  onClearFile,
   onChangeInputOptions,
   onSavePreset,
   onNotify,
@@ -131,6 +133,10 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
     });
     return () => unlisten?.();
   }, []);
+
+  useEffect(() => {
+    setResult(null);
+  }, [file?.path]);
 
   // Auto-run validation preview when rules change
   useEffect(() => {
@@ -360,6 +366,7 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
         loading={loading}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
+        onClearFile={onClearFile}
       />
 
       {/* Mode Switcher Bar */}

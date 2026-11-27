@@ -104,7 +104,12 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
 
   // Automatically run Header Health Check whenever file list or allSheets changes
   useEffect(() => {
-    if (files.length === 0 || !isTauriRuntime()) {
+    if (files.length === 0) {
+      setReport(null);
+      setResult(null);
+      return;
+    }
+    if (!isTauriRuntime()) {
       setReport(null);
       return;
     }

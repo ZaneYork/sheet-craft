@@ -34,6 +34,7 @@ interface ConvertWorkspaceProps {
   loading: boolean;
   appliedPreset?: Record<string, unknown> | null;
   onPickFile: () => void;
+  onClearFile: () => void;
   onChangeInputOptions: (patch: Partial<InputOptions>) => void;
   onSavePreset: (name: string, config: Record<string, unknown>) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -46,6 +47,7 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
   loading,
   appliedPreset,
   onPickFile,
+  onClearFile,
   onChangeInputOptions,
   onSavePreset,
   onNotify,
@@ -82,6 +84,7 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
 
   // Smart default target format: Excel -> CSV, CSV/TXT -> XLSX
   useEffect(() => {
+    setResult(null);
     if (!file) return;
     const fmt = file.preview.inspection.format;
     if (fmt === "csv" || fmt === "txt") {
@@ -186,6 +189,7 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
         loading={loading}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
+        onClearFile={onClearFile}
       />
 
       {/* Mobile Tab Bar */}

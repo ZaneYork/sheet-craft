@@ -221,6 +221,10 @@ export function App() {
     }
   }, [loadPath, showToast]);
 
+  const handleClearFile = useCallback(() => {
+    setFile(null);
+  }, []);
+
   const handleChangeInputOptions = useCallback(
     (patch: Partial<InputOptions>) => {
       if (!file) return;
@@ -335,6 +339,7 @@ export function App() {
           loading={loading}
           appliedPreset={appliedPreset?.module === "split" ? appliedPreset.config : null}
           onPickFile={() => void handlePickFile()}
+          onClearFile={handleClearFile}
           onChangeInputOptions={handleChangeInputOptions}
           onSavePreset={(name, cfg) => void handleSavePreset(name, cfg)}
           onNotify={showToast}
@@ -361,6 +366,7 @@ export function App() {
           loading={loading}
           appliedPreset={appliedPreset?.module === "convert" ? appliedPreset.config : null}
           onPickFile={() => void handlePickFile()}
+          onClearFile={handleClearFile}
           onChangeInputOptions={handleChangeInputOptions}
           onSavePreset={(name, cfg) => void handleSavePreset(name, cfg)}
           onNotify={showToast}
@@ -375,6 +381,7 @@ export function App() {
           loading={loading}
           appliedPreset={appliedPreset?.module === "clean" ? appliedPreset.config : null}
           onPickFile={() => void handlePickFile()}
+          onClearFile={handleClearFile}
           onChangeInputOptions={handleChangeInputOptions}
           onSavePreset={(name, cfg) => void handleSavePreset(name, cfg)}
           onNotify={showToast}
@@ -399,6 +406,7 @@ export function App() {
           loading={loading}
           appliedPreset={appliedPreset?.module === "validate" ? appliedPreset.config : null}
           onPickFile={() => void handlePickFile()}
+          onClearFile={handleClearFile}
           onChangeInputOptions={handleChangeInputOptions}
           onSavePreset={(name, cfg) => void handleSavePreset(name, cfg)}
           onNotify={showToast}

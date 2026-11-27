@@ -49,6 +49,7 @@ interface CleanWorkspaceProps {
   loading: boolean;
   appliedPreset?: Record<string, unknown> | null;
   onPickFile: () => void;
+  onClearFile: () => void;
   onChangeInputOptions: (patch: Partial<InputOptions>) => void;
   onSavePreset: (name: string, config: Record<string, unknown>) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -74,6 +75,7 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
   loading,
   appliedPreset,
   onPickFile,
+  onClearFile,
   onChangeInputOptions,
   onSavePreset,
   onNotify,
@@ -125,6 +127,10 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
     () => steps.filter((s) => s.enabled).map((s) => s.step),
     [steps]
   );
+
+  useEffect(() => {
+    setResult(null);
+  }, [file?.path]);
 
   // Real-time Rust preview whenever active steps change!
   useEffect(() => {
@@ -313,6 +319,7 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
         loading={loading}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
+        onClearFile={onClearFile}
       />
 
       {/* Mobile Tab Switcher */}

@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   FolderOpen,
   RefreshCw,
+  X,
 } from "lucide-react";
 import type {
   FileInspection,
@@ -18,6 +19,7 @@ interface FileContextBarProps {
   loading?: boolean;
   onChangeOptions: (patch: Partial<InputOptions>) => void;
   onReplaceFile: () => void;
+  onClearFile?: () => void;
 }
 
 const ENCODINGS: TextEncoding[] = [
@@ -41,16 +43,17 @@ export const FileContextBar: React.FC<FileContextBarProps> = ({
   loading = false,
   onChangeOptions,
   onReplaceFile,
+  onClearFile,
 }) => {
   const isDelimited = inspection.format === "csv" || inspection.format === "txt";
 
   return (
     <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 px-3.5 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
-      {/* Row 1: File identity (+ compact replace button on mobile) */}
+      {/* Row 1: File identity (+ compact replace & clear buttons on mobile) */}
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
           <FileSpreadsheet className="w-4 h-4 text-indigo-500 shrink-0" />
-          <span className="text-[13px] font-medium truncate max-w-[140px] sm:max-w-[280px]">
+          <span className="text-[13px] font-medium truncate max-w-[130px] sm:max-w-[280px]">
             {inspection.fileName}
           </span>
           <span className="text-[11.5px] text-[var(--text-muted)] tabular-nums shrink-0">
@@ -62,15 +65,28 @@ export const FileContextBar: React.FC<FileContextBarProps> = ({
           </span>
         </div>
 
-        {/* Mobile inline replace button so it never dangles onto a 3rd row */}
-        <button
-          type="button"
-          onClick={onReplaceFile}
-          className="lg:hidden inline-flex items-center gap-1 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[11.5px] font-medium text-[var(--text-secondary)] shrink-0 cursor-pointer"
-        >
-          <FolderOpen className="w-3.5 h-3.5" />
-          <span>更换</span>
-        </button>
+        {/* Mobile inline replace & clear buttons */}
+        <div className="lg:hidden flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onReplaceFile}
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[11.5px] font-medium text-[var(--text-secondary)] shrink-0 cursor-pointer"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>更换</span>
+          </button>
+          {onClearFile && (
+            <button
+              type="button"
+              onClick={onClearFile}
+              title="清除已选文件"
+              aria-label="清除已选文件"
+              className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-rose-500/10 hover:border-rose-500/30 text-[var(--text-muted)] hover:text-rose-500 transition-colors shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Row 2 (mobile) / Right (desktop): Horizontally scrollable compact pills */}
@@ -176,7 +192,7 @@ export const FileContextBar: React.FC<FileContextBarProps> = ({
           <RefreshCw className="w-3.5 h-3.5 text-indigo-500 animate-spin mx-1 shrink-0" />
         )}
 
-        {/* Desktop replace button */}
+        {/* Desktop replace & clear buttons */}
         <button
           type="button"
           onClick={onReplaceFile}
@@ -185,6 +201,18 @@ export const FileContextBar: React.FC<FileContextBarProps> = ({
           <FolderOpen className="w-3.5 h-3.5" />
           <span>更换文件</span>
         </button>
+        {onClearFile && (
+          <button
+            type="button"
+            onClick={onClearFile}
+            title="清除已选文件，返回未选定状态"
+            aria-label="清除已选文件"
+            className="hidden lg:inline-flex items-center gap-1 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-rose-500/10 hover:border-rose-500/30 text-[11.5px] font-medium text-[var(--text-muted)] hover:text-rose-500 transition-colors shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>清除</span>
+          </button>
+        )}
       </div>
     </div>
   );

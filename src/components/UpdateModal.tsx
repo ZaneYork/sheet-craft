@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { BrandMark } from "@/components/LayoutShell";
+import { MarkdownView } from "@/components/MarkdownView";
 import {
   GITHUB_RELEASES_URL,
   type UpdateCheckResult,
@@ -134,8 +135,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div className="text-[11.5px] font-medium text-[var(--text-muted)]">
                   版本说明（{info.releaseName}）
                 </div>
-                <div className="max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed">
-                  {info.releaseNotes}
+                <div className="max-h-56 overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
+                  <MarkdownView
+                    content={info.releaseNotes}
+                    onOpenLink={(url) => void handleOpenUrl(url)}
+                  />
                 </div>
               </div>
 
