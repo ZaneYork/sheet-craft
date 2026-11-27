@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"SheetCraft default capabilities for Desktop and Android","local":true,"windows":["main"],"permissions":["core:default","dialog:default","fs:default","opener:default"]}}

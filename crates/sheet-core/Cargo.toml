@@ -1,0 +1,22 @@
+[package]
+name = "sheet-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+calamine = { version = "0.38", features = ["dates"] }
+rust_xlsxwriter = "0.104"
+csv = "1.4"
+encoding_rs = "0.8"
+chardetng = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.13"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,430 @@
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::error::{CoreError, CoreResult};
+use crate::io::encoding::{decode_bytes, detect_encoding};
+use crate::io::text_guard::build_column_meta;
+use crate::model::{FileFormat, FileInspection, InputOptions, TableData, TablePreview};
+
+const SAMPLE_BYTES: usize = 64 * 1024;
+const CANDIDATE_DELIMITERS: [char; 4] = ['|', ',', '\t', ';'];
+
+/// Sniff the most plausible delimiter for a single line.
+pub fn sniff_delimiter(line: &str) -> (char, usize) {
+    let mut best = (',', 1usize);
+    for &delim in &CANDIDATE_DELIMITERS {
+        let count = line.matches(delim).count() + 1;
+        if count > best.1 {
+            best = (delim, count);
+        }
+    }
+    best
+}
+
+fn parse_single_line(line: &str, delimiter: char) -> Vec<String> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .delimiter(delimiter as u8)
+        .flexible(true)
+        .from_reader(line.as_bytes());
+
+    if let Some(Ok(record)) = reader.records().next() {
+        record.iter().map(|s| s.to_string()).collect()
+    } else {
+        line.split(delimiter).map(|s| s.to_string()).collect()
+    }
+}
+
+/// Count non-empty lines quickly via raw byte scanning (supports UTF-8/GB18030/ASCII).
+fn count_lines_fast<R: Read + Seek>(reader: &mut R) -> CoreResult<usize> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut newlines = 0usize;
+    let mut total_bytes = 0usize;
+    let mut last_byte = 0u8;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n;
+        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        last_byte = buf[n - 1];
+    }
+
+    if total_bytes == 0 {
+        return Ok(0);
+    }
+    Ok(if last_byte == b'\n' { newlines } else { newlines + 1 })
+}
+
+/// Inspect and preview a CSV/TXT file over any Read + Seek stream.
+pub fn preview_csv<R: Read + Seek>(
+    mut reader: R,
+    file_name: &str,
+    file_size: u64,
+    format: FileFormat,
+    options: &InputOptions,
+) -> CoreResult<TablePreview> {
+    reader.seek(SeekFrom::Start(0))?;
+
+    // 1. Sample bytes for encoding detection
+    let mut sample = vec![0u8; SAMPLE_BYTES];
+    let sample_n = reader.read(&mut sample)?;
+    sample.truncate(sample_n);
+    let encoding = options
+        .encoding
+        .unwrap_or_else(|| detect_encoding(&sample));
+
+    // 2. Count total lines fast
+    let raw_line_count = count_lines_fast(&mut reader)?;
+
+    // 3. Read only needed lines for preview
+    reader.seek(SeekFrom::Start(0))?;
+    let mut buf_reader = BufReader::new(reader);
+    let preview_limit = options.preview_limit.max(1);
+    let lines_needed = options.header_row_index + usize::from(options.has_header) + preview_limit + 2;
+
+    let mut raw_lines: Vec<String> = Vec::with_capacity(lines_needed.min(512));
+    let mut line_buf = Vec::new();
+    while raw_lines.len() < lines_needed {
+        line_buf.clear();
+        let n = buf_reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let decoded = decode_bytes(&line_buf, encoding);
+        let trimmed = decoded.trim_end_matches(&['\r', '\n'][..]).to_string();
+        raw_lines.push(trimmed);
+    }
+
+    // 4. Sniff header & body delimiters (with legacy mixed-delimiter tolerance)
+    let header_line = raw_lines.get(options.header_row_index).map(String::as_str).unwrap_or("");
+    let first_data_idx = if options.has_header {
+        options.header_row_index + 1
+    } else {
+        options.header_row_index
+    };
+    let first_data_line = raw_lines.get(first_data_idx).map(String::as_str);
+
+    let (header_delim, body_delim) = if let Some(user_delim) = options.delimiter {
+        // Respect user delimiter for body, still tolerate mismatched header if header lacks it
+        if options.has_header && !header_line.is_empty() && !header_line.contains(user_delim) {
+            let (sniffed_hdr, cols) = sniff_delimiter(header_line);
+            if cols > 1 {
+                (sniffed_hdr, user_delim)
+            } else {
+                (user_delim, user_delim)
+            }
+        } else {
+            (user_delim, user_delim)
+        }
+    } else {
+        let (hdr_delim, hdr_cols) = sniff_delimiter(header_line);
+        if let Some(body_line) = first_data_line {
+            let body_matches = body_line.matches(hdr_delim).count();
+            if !body_line.is_empty() && (body_matches == 0 || (body_matches + 1) * 2 < hdr_cols) {
+                let (b_delim, b_cols) = sniff_delimiter(body_line);
+                if b_cols > 1 {
+                    (hdr_delim, b_delim)
+                } else {
+                    (hdr_delim, hdr_delim)
+                }
+            } else {
+                (hdr_delim, hdr_delim)
+            }
+        } else {
+            (hdr_delim, hdr_delim)
+        }
+    };
+
+    // 5. Parse preview rows
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut max_cols = 0usize;
+
+    let mut headers: Vec<String> = if options.has_header && !header_line.is_empty() {
+        let parsed = parse_single_line(header_line, header_delim)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let t = s.trim();
+                if t.is_empty() {
+                    format!("列_{}", i + 1)
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect::<Vec<_>>();
+        max_cols = max_cols.max(parsed.len());
+        parsed
+    } else {
+        Vec::new()
+    };
+
+    for line in raw_lines.iter().skip(first_data_idx).take(preview_limit) {
+        if line.is_empty() {
+            continue;
+        }
+        let parsed = parse_single_line(line, body_delim);
+        max_cols = max_cols.max(parsed.len());
+        rows.push(parsed);
+    }
+
+    if !options.has_header {
+        headers = (0..max_cols).map(|i| format!("列_{}", i + 1)).collect();
+    } else if headers.len() < max_cols {
+        for i in headers.len()..max_cols {
+            headers.push(format!("列_{}", i + 1));
+        }
+    }
+
+    // Normalize preview row widths
+    for row in &mut rows {
+        if row.len() < headers.len() {
+            row.resize(headers.len(), String::new());
+        }
+    }
+
+    let total_data_rows = raw_line_count.saturating_sub(first_data_idx);
+    let columns = build_column_meta(&headers, &rows);
+    let truncated = total_data_rows > rows.len();
+
+    let inspection = FileInspection {
+        file_name: file_name.to_string(),
+        file_size,
+        format,
+        sheets: Vec::new(),
+        active_sheet: None,
+        detected_encoding: Some(encoding),
+        detected_delimiter: Some(body_delim),
+        header_delimiter: if header_delim != body_delim {
+            Some(header_delim)
+        } else {
+            None
+        },
+        total_rows: total_data_rows,
+        total_cols: headers.len(),
+        has_header: options.has_header,
+        header_row_index: options.header_row_index,
+    };
+
+    Ok(TablePreview {
+        inspection,
+        columns,
+        rows,
+        truncated,
+    })
+}
+
+/// Ensure delimiter char is valid ASCII single-byte delimiter for csv crate.
+pub fn validate_delimiter(delim: char) -> CoreResult<u8> {
+    if delim.is_ascii() {
+        Ok(delim as u8)
+    } else {
+        Err(CoreError::InvalidConfig(format!(
+            "分隔符 '{}' 不是有效的 ASCII 字符",
+            delim
+        )))
+    }
+}
+
+/// Stream a CSV/TXT file row-by-row with low constant memory and cancellation checks.
+pub fn stream_csv_rows<R, S, FH, FR>(
+    mut reader: R,
+    options: &InputOptions,
+    cancel: Option<&AtomicBool>,
+    on_headers: FH,
+    mut on_row: FR,
+) -> CoreResult<(S, usize)>
+where
+    R: Read + Seek,
+    FH: FnOnce(Vec<String>) -> CoreResult<S>,
+    FR: FnMut(&S, Vec<String>) -> CoreResult<()>,
+{
+    reader.seek(SeekFrom::Start(0))?;
+    let mut sample = vec![0u8; SAMPLE_BYTES];
+    let sample_n = reader.read(&mut sample)?;
+    sample.truncate(sample_n);
+    let encoding = options
+        .encoding
+        .unwrap_or_else(|| detect_encoding(&sample));
+
+    // Peek header & first data line for delimiter detection
+    reader.seek(SeekFrom::Start(0))?;
+    let mut peek_reader = BufReader::new(&mut reader);
+    let mut peek_lines = Vec::new();
+    let peek_needed = options.header_row_index + usize::from(options.has_header) + 2;
+    let mut line_buf = Vec::new();
+    while peek_lines.len() < peek_needed {
+        line_buf.clear();
+        let n = peek_reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let decoded = decode_bytes(&line_buf, encoding);
+        peek_lines.push(decoded.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
+
+    let header_line = peek_lines
+        .get(options.header_row_index)
+        .map(String::as_str)
+        .unwrap_or("");
+    let first_data_idx = if options.has_header {
+        options.header_row_index + 1
+    } else {
+        options.header_row_index
+    };
+    let first_data_line = peek_lines.get(first_data_idx).map(String::as_str);
+
+    let (header_delim, body_delim) = if let Some(user_delim) = options.delimiter {
+        if options.has_header && !header_line.is_empty() && !header_line.contains(user_delim) {
+            let (sniffed_hdr, cols) = sniff_delimiter(header_line);
+            if cols > 1 {
+                (sniffed_hdr, user_delim)
+            } else {
+                (user_delim, user_delim)
+            }
+        } else {
+            (user_delim, user_delim)
+        }
+    } else {
+        let (hdr_delim, hdr_cols) = sniff_delimiter(header_line);
+        if let Some(body_line) = first_data_line {
+            let body_matches = body_line.matches(hdr_delim).count();
+            if !body_line.is_empty() && (body_matches == 0 || (body_matches + 1) * 2 < hdr_cols) {
+                let (b_delim, b_cols) = sniff_delimiter(body_line);
+                if b_cols > 1 {
+                    (hdr_delim, b_delim)
+                } else {
+                    (hdr_delim, hdr_delim)
+                }
+            } else {
+                (hdr_delim, hdr_delim)
+            }
+        } else {
+            (hdr_delim, hdr_delim)
+        }
+    };
+
+    let headers: Vec<String> = if options.has_header && !header_line.is_empty() {
+        parse_single_line(header_line, header_delim)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let t = s.trim();
+                if t.is_empty() {
+                    format!("列_{}", i + 1)
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect()
+    } else {
+        let col_count = first_data_line
+            .map(|l| parse_single_line(l, body_delim).len())
+            .unwrap_or(0);
+        (0..col_count).map(|i| format!("列_{}", i + 1)).collect()
+    };
+
+    let expected_cols = headers.len();
+    let header_state = on_headers(headers)?;
+
+    // Stream full file from start
+    reader.seek(SeekFrom::Start(0))?;
+    let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
+    let mut raw_idx = 0usize;
+    let mut emitted = 0usize;
+    line_buf.clear();
+
+    loop {
+        if let Some(flag) = cancel {
+            if emitted % 1024 == 0 && flag.load(Ordering::Relaxed) {
+                return Err(CoreError::Cancelled);
+            }
+        }
+        line_buf.clear();
+        let n = buf_reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let current_idx = raw_idx;
+        raw_idx += 1;
+        if current_idx < first_data_idx {
+            continue;
+        }
+        let decoded = decode_bytes(&line_buf, encoding);
+        let trimmed = decoded.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parsed = parse_single_line(trimmed, body_delim);
+        if parsed.len() < expected_cols {
+            parsed.resize(expected_cols, String::new());
+        }
+        on_row(&header_state, parsed)?;
+        emitted += 1;
+    }
+
+    Ok((header_state, emitted))
+}
+
+/// Read an entire CSV/TXT stream into a `TableData`.
+pub fn read_csv_table<R: Read + Seek>(
+    reader: R,
+    options: &InputOptions,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<TableData> {
+    let mut rows = Vec::new();
+
+    let (headers, _) = stream_csv_rows(
+        reader,
+        options,
+        cancel,
+        |h| Ok(h),
+        |_, r| {
+            rows.push(r);
+            Ok(())
+        },
+    )?;
+
+    Ok(TableData {
+        headers,
+        rows,
+        sheet_name: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use encoding_rs::GB18030;
+
+    use super::*;
+    use crate::model::TextEncoding;
+
+    #[test]
+    fn previews_gb18030_pipe_csv_and_mixed_delimiters() {
+        let content = "姓名,证件号,金额\n张三|11010519491231002X|120.5\n李四|000000200001010001|88.0\n";
+        let (encoded, _, _) = GB18030.encode(content);
+        let cursor = Cursor::new(encoded.into_owned());
+
+        let preview = preview_csv(
+            cursor,
+            "流水.csv",
+            content.len() as u64,
+            FileFormat::Csv,
+            &InputOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(preview.inspection.detected_encoding, Some(TextEncoding::Gb18030));
+        assert_eq!(preview.inspection.detected_delimiter, Some('|'));
+        assert_eq!(preview.inspection.header_delimiter, Some(','));
+        assert_eq!(preview.inspection.total_rows, 2);
+        assert_eq!(preview.columns.len(), 3);
+        assert_eq!(preview.columns[0].name, "姓名");
+        assert_eq!(preview.rows[0][1], "11010519491231002X");
+    }
+}

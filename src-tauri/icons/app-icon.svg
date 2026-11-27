@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- SheetCraft app icon · squircle + sheet matrix (merged header / split cells / crafted accent cell) -->
+  <defs>
+    <!-- Squircle body (macOS 824px grid, 100px safe margin) -->
+    <path id="body" d="M512 100H700C860 100 924 164 924 324V700C924 860 860 924 700 924H324C164 924 100 860 100 700V324C100 164 164 100 324 100Z"/>
+    <clipPath id="clip">
+      <use href="#body"/>
+    </clipPath>
+
+    <!-- Base: deep indigo diagonal -->
+    <linearGradient id="bg" x1="180" y1="120" x2="844" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6E6BF7"/>
+      <stop offset="0.45" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#27237A"/>
+    </linearGradient>
+    <!-- Aurora glows -->
+    <radialGradient id="glowViolet" cx="260" cy="190" r="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#C4B5FD" stop-opacity="0.5"/>
+      <stop offset="0.5" stop-color="#A78BFA" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#A78BFA" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="740" cy="980" r="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#06B6D4" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Top sheen -->
+    <linearGradient id="sheen" x1="0" y1="100" x2="0" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <!-- Hairline rim: bright top, fading bottom -->
+    <linearGradient id="rim" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <!-- Tile fills -->
+    <linearGradient id="tile" x1="0" y1="264" x2="0" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E0E7FF"/>
+    </linearGradient>
+    <linearGradient id="tileSoft" x1="0" y1="444" x2="0" y2="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="1" stop-color="#EEF2FF" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="552" y1="636" x2="790" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#67E8F9"/>
+      <stop offset="0.55" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#D946EF"/>
+    </linearGradient>
+    <linearGradient id="accentSheen" x1="0" y1="642" x2="0" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Soft blurs (resvg-safe: feGaussianBlur only) -->
+    <filter id="dockShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="tileShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+    <filter id="accentGlow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="30"/>
+    </filter>
+  </defs>
+
+  <!-- Dock shadow -->
+  <use href="#body" fill="#0B0A2E" fill-opacity="0.38" transform="translate(0 14)" filter="url(#dockShadow)"/>
+
+  <!-- Body -->
+  <use href="#body" fill="url(#bg)"/>
+  <g clip-path="url(#clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#glowViolet)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#glowCyan)"/>
+    <rect x="100" y="100" width="824" height="460" fill="url(#sheen)"/>
+  </g>
+  <use href="#body" fill="none" stroke="url(#rim)" stroke-width="4" clip-path="url(#clip)"/>
+
+  <!-- Tile shadows -->
+  <g fill="#1E1B4B" fill-opacity="0.42" filter="url(#tileShadow)" transform="translate(0 16)">
+    <rect x="252" y="264" width="520" height="136" rx="40"/>
+    <rect x="252" y="444" width="238" height="136" rx="40"/>
+    <rect x="534" y="444" width="238" height="136" rx="40"/>
+    <rect x="252" y="624" width="238" height="136" rx="40"/>
+  </g>
+  <!-- Accent glow -->
+  <rect x="552" y="642" width="238" height="136" rx="40" fill="#22D3EE" fill-opacity="0.55" filter="url(#accentGlow)"/>
+
+  <!-- Merged header row -->
+  <rect x="252" y="264" width="520" height="136" rx="40" fill="url(#tile)"/>
+  <!-- Split cells -->
+  <rect x="252" y="444" width="238" height="136" rx="40" fill="url(#tileSoft)"/>
+  <rect x="534" y="444" width="238" height="136" rx="40" fill="url(#tileSoft)"/>
+  <rect x="252" y="624" width="238" height="136" rx="40" fill="url(#tile)"/>
+  <!-- Crafted accent cell: lifted out of the grid -->
+  <rect x="552" y="642" width="238" height="136" rx="40" fill="url(#accent)"/>
+  <rect x="552" y="642" width="238" height="136" rx="40" fill="url(#accentSheen)"/>
+  <rect x="553.5" y="643.5" width="235" height="133" rx="38.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="3"/>
+</svg>

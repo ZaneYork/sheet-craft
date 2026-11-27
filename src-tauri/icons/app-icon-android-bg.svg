@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- SheetCraft Android adaptive icon full-bleed background (matches PC squircle gradient) -->
+  <defs>
+    <linearGradient id="bg" x1="120" y1="80" x2="904" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6E6BF7"/>
+      <stop offset="0.45" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#27237A"/>
+    </linearGradient>
+    <radialGradient id="glowViolet" cx="240" cy="160" r="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#C4B5FD" stop-opacity="0.5"/>
+      <stop offset="0.5" stop-color="#A78BFA" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#A78BFA" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="760" cy="1000" r="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#06B6D4" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#glowViolet)"/>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#glowCyan)"/>
+  <rect x="0" y="0" width="1024" height="540" fill="url(#sheen)"/>
+</svg>

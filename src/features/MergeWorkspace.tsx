@@ -1,0 +1,658 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  FileSpreadsheet,
+  Files,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import type {
+  HeaderAlignment,
+  MergeConfig,
+  MergeHeaderReport,
+  MergeOutputMode,
+  OutputFormat,
+  PlatformInfo,
+  ProgressUpdate,
+  TaskResult,
+  TextEncoding,
+} from "@/types/sheet";
+import {
+  cancelTask,
+  executeMerge,
+  extractFileName,
+  inspectMerge,
+  isTauriRuntime,
+  listenTaskProgress,
+  pickTableFiles,
+} from "@/lib/tauri";
+import { FileDropZone } from "@/components/FileDropZone";
+import { ExecutionFooter } from "@/components/ExecutionFooter";
+
+interface MergeWorkspaceProps {
+  files: string[];
+  platform: PlatformInfo;
+  isDragging: boolean;
+  appliedPreset?: Record<string, unknown> | null;
+  onChangeFiles: (files: string[]) => void;
+  onSavePreset: (name: string, config: Record<string, unknown>) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
+  files,
+  platform,
+  isDragging,
+  appliedPreset,
+  onChangeFiles,
+  onSavePreset,
+  onNotify,
+}) => {
+  const [mobileTab, setMobileTab] = useState<"files" | "config">("files");
+  const [allSheets, setAllSheets] = useState<boolean>(false);
+  const [alignment, setAlignment] = useState<HeaderAlignment>("union");
+  const [outputMode, setOutputMode] = useState<MergeOutputMode>("single_sheet");
+  const [outputFormat, setOutputFormat] = useState<OutputFormat>("xlsx");
+  const [csvEncoding, setCsvEncoding] = useState<TextEncoding>("UTF-8-BOM");
+  const [csvDelimiter, setCsvDelimiter] = useState<string>(",");
+  const [addSourceFileCol, setAddSourceFileCol] = useState<boolean>(false);
+  const [addSourceSheetCol, setAddSourceSheetCol] = useState<boolean>(false);
+  const [skipEmptyRows, setSkipEmptyRows] = useState<boolean>(true);
+  const [outputName, setOutputName] = useState<string>("合并结果");
+  const [outputDir, setOutputDir] = useState<string | null>(null);
+
+  const [report, setReport] = useState<MergeHeaderReport | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<ProgressUpdate | null>(null);
+  const [result, setResult] = useState<TaskResult | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!appliedPreset) return;
+    if (appliedPreset.alignment === "union" || appliedPreset.alignment === "intersection" || appliedPreset.alignment === "positional") {
+      setAlignment(appliedPreset.alignment);
+    }
+    if (appliedPreset.outputMode === "single_sheet" || appliedPreset.outputMode === "multi_sheet") {
+      setOutputMode(appliedPreset.outputMode);
+    }
+    if (appliedPreset.outputFormat === "xlsx" || appliedPreset.outputFormat === "csv" || appliedPreset.outputFormat === "txt") {
+      setOutputFormat(appliedPreset.outputFormat);
+    }
+    if (typeof appliedPreset.allSheets === "boolean") setAllSheets(appliedPreset.allSheets);
+    if (typeof appliedPreset.addSourceFileCol === "boolean") setAddSourceFileCol(appliedPreset.addSourceFileCol);
+    if (typeof appliedPreset.addSourceSheetCol === "boolean") setAddSourceSheetCol(appliedPreset.addSourceSheetCol);
+    if (typeof appliedPreset.skipEmptyRows === "boolean") setSkipEmptyRows(appliedPreset.skipEmptyRows);
+  }, [appliedPreset]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listenTaskProgress((u) => {
+      if (u.taskId === activeTaskIdRef.current) {
+        setProgress(u);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }, []);
+
+  // Automatically run Header Health Check whenever file list or allSheets changes
+  useEffect(() => {
+    if (files.length === 0 || !isTauriRuntime()) {
+      setReport(null);
+      return;
+    }
+    let cancelled = false;
+    setInspecting(true);
+    inspectMerge(
+      files.map((p) => ({ path: p, displayName: extractFileName(p) })),
+      allSheets
+    )
+      .then((rep) => {
+        if (!cancelled) setReport(rep);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setReport(null);
+          onNotify(`表头体检失败：${String(err)}`, true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setInspecting(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [files, allSheets, onNotify]);
+
+  const handleAddFiles = async () => {
+    if (!isTauriRuntime()) {
+      onNotify("请在 Tauri 桌面端或 Android 端选择多个本地文件进行合并", true);
+      return;
+    }
+    try {
+      const picked = await pickTableFiles(true);
+      if (picked.length > 0) {
+        const merged = [...files];
+        for (const p of picked) {
+          if (!merged.includes(p)) merged.push(p);
+        }
+        onChangeFiles(merged);
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  };
+
+  const moveItem = (index: number, delta: -1 | 1) => {
+    const next = [...files];
+    const target = index + delta;
+    if (target < 0 || target >= next.length) return;
+    [next[index], next[target]] = [next[target], next[index]];
+    onChangeFiles(next);
+  };
+
+  const removeItem = (index: number) => {
+    onChangeFiles(files.filter((_, i) => i !== index));
+  };
+
+  const buildConfig = (): MergeConfig => ({
+    alignment,
+    outputMode,
+    outputFormat,
+    allSheets,
+    addSourceFileCol,
+    addSourceSheetCol,
+    skipEmptyRows,
+    outputName: outputName.trim() || "合并结果",
+    excelStyle: {
+      withHeader: true,
+      freezeHeader: true,
+      autoColWidth: true,
+      textGuard: true,
+    },
+    csvOptions: {
+      withHeader: true,
+      encoding: csvEncoding,
+      delimiter: csvDelimiter,
+    },
+  });
+
+  const handleExecute = async () => {
+    if (files.length === 0) return;
+    if (!isTauriRuntime()) {
+      onNotify("请在 Tauri 应用中执行实际合并", true);
+      return;
+    }
+    const taskId = `merge_${Date.now()}`;
+    activeTaskIdRef.current = taskId;
+    setRunning(true);
+    setResult(null);
+    setProgress({
+      taskId,
+      phase: "reading",
+      processed: 0,
+      total: files.length,
+      percent: 0,
+      message: "正在读取待合并文件…",
+    });
+    try {
+      const res = await executeMerge({
+        taskId,
+        sources: files.map((p) => ({ path: p, displayName: extractFileName(p) })),
+        config: buildConfig(),
+        outputDir,
+      });
+      setResult(res);
+      onNotify(res.summary);
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setRunning(false);
+      activeTaskIdRef.current = null;
+    }
+  };
+
+  const handleCancel = async () => {
+    if (activeTaskIdRef.current) {
+      await cancelTask(activeTaskIdRef.current);
+      onNotify("正在取消合并任务…");
+    }
+  };
+
+  if (files.length === 0) {
+    return (
+      <FileDropZone
+        platform={platform}
+        isDragging={isDragging}
+        multiple
+        title={
+          platform.supportsDragDrop
+            ? "拖入多个表格文件合并，或点击多选"
+            : "点击选择多个待合并的表格文件"
+        }
+        subtitle="支持 .xlsx / .xls / .csv / .txt 混合合并，自动检查表头差异并对齐列"
+        onPickFile={() => void handleAddFiles()}
+      />
+    );
+  }
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+      {/* Mobile Tab Switcher (< lg) */}
+      <div className="lg:hidden flex items-center gap-1 p-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
+        <button
+          type="button"
+          onClick={() => setMobileTab("files")}
+          className={`flex-1 inline-flex items-center justify-center gap-1.5 h-9 rounded-lg text-[13px] font-medium transition-colors ${
+            mobileTab === "files"
+              ? "bg-[var(--accent-soft)] text-indigo-600 dark:text-indigo-400"
+              : "text-[var(--text-secondary)]"
+          }`}
+        >
+          <Files className="w-4 h-4" />
+          <span>文件与体检 ({files.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab("config")}
+          className={`flex-1 inline-flex items-center justify-center gap-1.5 h-9 rounded-lg text-[13px] font-medium transition-colors ${
+            mobileTab === "config"
+              ? "bg-[var(--accent-soft)] text-indigo-600 dark:text-indigo-400"
+              : "text-[var(--text-secondary)]"
+          }`}
+        >
+          <SlidersHorizontal className="w-4 h-4" />
+          <span>合并设置</span>
+        </button>
+      </div>
+
+      <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+        {/* Left: File Queue & Header Health Check */}
+        <div
+          className={`flex-1 min-w-0 min-h-0 h-full overflow-y-auto overscroll-contain p-4 pb-8 space-y-4 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)] ${
+            mobileTab === "files" ? "block" : "hidden lg:block"
+          }`}
+        >
+          {/* File Queue Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[13.5px] font-semibold">
+                待合并队列（{files.length} 个文件）
+              </h2>
+              <p className="text-[11.5px] text-[var(--text-muted)]">
+                将按下方顺序合并，支持继续拖入新文件或调整先后顺序
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleAddFiles()}
+                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[12px] font-medium cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>添加文件</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeFiles([])}
+                className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[12px] text-[var(--text-secondary)] cursor-pointer"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+
+          {/* File List */}
+          <div className="space-y-1.5">
+            {files.map((fp, idx) => (
+              <div
+                key={fp}
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-5 text-center text-[11.5px] text-[var(--text-muted)] tabular-nums shrink-0">
+                    {idx + 1}
+                  </span>
+                  <FileSpreadsheet className="w-4 h-4 text-indigo-500 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium truncate">
+                      {extractFileName(fp)}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)] truncate">
+                      {fp}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={idx === 0}
+                    onClick={() => moveItem(idx, -1)}
+                    className="p-1.5 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] disabled:opacity-30 cursor-pointer"
+                    title="上移"
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={idx === files.length - 1}
+                    onClick={() => moveItem(idx, 1)}
+                    className="p-1.5 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] disabled:opacity-30 cursor-pointer"
+                    title="下移"
+                  >
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeItem(idx)}
+                    className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                    title="移除"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Live Header Health Check Card */}
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-[13px] font-semibold">
+                {inspecting ? (
+                  <RefreshCw className="w-4 h-4 text-indigo-500 animate-spin" />
+                ) : report?.allIdentical ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-500" />
+                )}
+                <span>表头一致性体检</span>
+              </div>
+              {report && (
+                <span className="text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                  共 {report.sources.length} 张表 · 合计 {report.totalRows.toLocaleString()} 行
+                </span>
+              )}
+            </div>
+
+            {report && (
+              <>
+                {report.allIdentical ? (
+                  <p className="text-[12.5px] text-emerald-700 dark:text-emerald-400">
+                    所有来源表头完全一致（共 {report.unionHeaders.length} 列），可直接安全合并。
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-[12.5px] text-amber-700 dark:text-amber-400">
+                      检测到部分来源表头不一致：并集共 {report.unionHeaders.length} 列，共同列 {report.commonHeaders.length} 列。建议右侧选用「按列名并集对齐」避免串列。
+                    </p>
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                      {report.sources.map((src, i) => (
+                        <div
+                          key={`${src.fileName}-${src.sheetName ?? i}`}
+                          className="px-2.5 py-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[12px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium truncate">
+                              {src.fileName}
+                              {src.sheetName ? ` / ${src.sheetName}` : ""}
+                            </span>
+                            <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                              {src.rowCount.toLocaleString()} 行 · {src.headers.length} 列
+                            </span>
+                          </div>
+                          {src.missingFromUnion.length > 0 && (
+                            <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                              缺少列：{src.missingFromUnion.join("、")}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {report.unionHeaders.slice(0, 18).map((h) => {
+                    const isCommon = report.commonHeaders.includes(h);
+                    return (
+                      <span
+                        key={h}
+                        className={`px-2 py-0.5 rounded text-[11px] border ${
+                          isCommon
+                            ? "bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                            : "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300"
+                        }`}
+                      >
+                        {h}
+                      </span>
+                    );
+                  })}
+                  {report.unionHeaders.length > 18 && (
+                    <span className="text-[11px] text-[var(--text-muted)] px-1">
+                      +{report.unionHeaders.length - 18} 列
+                    </span>
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+
+        {/* Right: Merge Configuration */}
+        <div
+          className={`flex-1 lg:flex-none w-full lg:w-[390px] xl:w-[420px] min-h-0 h-full overflow-y-auto overscroll-contain bg-[var(--bg-canvas)] p-4 pb-8 space-y-4 ${
+            mobileTab === "config" ? "block" : "hidden lg:block"
+          }`}
+        >
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-3">
+            <div className="text-[12px] font-semibold text-[var(--text-secondary)]">
+              合并方式
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  { id: "single_sheet", title: "合为一张表", desc: "所有行纵向拼接" },
+                  { id: "multi_sheet", title: "汇集为多 Sheet", desc: "每来源独立分表" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setOutputMode(item.id)}
+                  className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                    outputMode === item.id
+                      ? "border-indigo-500 bg-[var(--accent-soft)]"
+                      : "border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  <div className="text-[12.5px] font-medium">{item.title}</div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                    {item.desc}
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            {outputMode === "single_sheet" && (
+              <div className="space-y-1.5 pt-1">
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  表头对齐策略
+                </div>
+                {(
+                  [
+                    {
+                      id: "union",
+                      title: "按列名并集对齐（推荐）",
+                      desc: "保留全部列，缺失单元格自动留空",
+                    },
+                    {
+                      id: "intersection",
+                      title: "仅保留共同列（交集）",
+                      desc: "只输出所有文件都存在的列",
+                    },
+                    {
+                      id: "positional",
+                      title: "按列位置顺序拼接",
+                      desc: "忽略列名差异，按第 1、2、3…列直接拼",
+                    },
+                  ] as const
+                ).map((a) => (
+                  <label
+                    key={a.id}
+                    className={`flex items-start gap-2.5 p-2 rounded-lg border cursor-pointer transition-colors ${
+                      alignment === a.id
+                        ? "border-indigo-500/60 bg-[var(--accent-soft)]/60"
+                        : "border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="merge-align"
+                      checked={alignment === a.id}
+                      onChange={() => setAlignment(a.id)}
+                      className="mt-0.5 accent-indigo-600"
+                    />
+                    <div>
+                      <div className="text-[12.5px] font-medium">{a.title}</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">{a.desc}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
+            <div className="text-[12px] font-semibold text-[var(--text-secondary)]">
+              来源与输出设置
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[12px] text-[var(--text-secondary)]">
+                输出文件名
+              </label>
+              <input
+                type="text"
+                value={outputName}
+                onChange={(e) => setOutputName(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[13px] focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            {outputMode === "single_sheet" && (
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={outputFormat}
+                  onChange={(e) => setOutputFormat(e.target.value as OutputFormat)}
+                  className="h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[12px]"
+                >
+                  <option value="xlsx" className="bg-[var(--bg-surface)]">输出 .xlsx</option>
+                  <option value="csv" className="bg-[var(--bg-surface)]">输出 .csv</option>
+                  <option value="txt" className="bg-[var(--bg-surface)]">输出 .txt</option>
+                </select>
+                {outputFormat !== "xlsx" && (
+                  <select
+                    value={csvEncoding}
+                    onChange={(e) => setCsvEncoding(e.target.value as TextEncoding)}
+                    className="h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[12px]"
+                  >
+                    <option value="UTF-8-BOM" className="bg-[var(--bg-surface)]">UTF-8 BOM</option>
+                    <option value="UTF-8" className="bg-[var(--bg-surface)]">UTF-8</option>
+                    <option value="GB18030" className="bg-[var(--bg-surface)]">GB18030</option>
+                  </select>
+                )}
+              </div>
+            )}
+
+            {outputMode === "single_sheet" && outputFormat !== "xlsx" && (
+              <select
+                value={csvDelimiter}
+                onChange={(e) => setCsvDelimiter(e.target.value)}
+                className="w-full h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[12px]"
+              >
+                <option value="," className="bg-[var(--bg-surface)]">分隔符：逗号 (,)</option>
+                <option value="|" className="bg-[var(--bg-surface)]">分隔符：竖线 (|)</option>
+                <option value="\t" className="bg-[var(--bg-surface)]">分隔符：Tab</option>
+              </select>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allSheets}
+                  onChange={(e) => setAllSheets(e.target.checked)}
+                  className="accent-indigo-600"
+                />
+                <span>读取每个 Excel 工作簿内的全部工作表</span>
+              </label>
+              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={skipEmptyRows}
+                  onChange={(e) => setSkipEmptyRows(e.target.checked)}
+                  className="accent-indigo-600"
+                />
+                <span>自动跳过全空行</span>
+              </label>
+              {outputMode === "single_sheet" && (
+                <>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={addSourceFileCol}
+                      onChange={(e) => setAddSourceFileCol(e.target.checked)}
+                      className="accent-indigo-600"
+                    />
+                    <span>新增“来源文件”追踪列</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={addSourceSheetCol}
+                      onChange={(e) => setAddSourceSheetCol(e.target.checked)}
+                      className="accent-indigo-600"
+                    />
+                    <span>新增“来源工作表”追踪列</span>
+                  </label>
+                </>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <ExecutionFooter
+        platform={platform}
+        actionLabel={`开始合并 (${files.length} 个文件)`}
+        running={running}
+        progress={progress}
+        result={result}
+        outputDir={outputDir}
+        onChangeOutputDir={setOutputDir}
+        onSavePreset={() =>
+          onSavePreset(`合并方案 (${outputMode === "single_sheet" ? "单表" : "多Sheet"})`, {
+            alignment,
+            outputMode,
+            outputFormat,
+            allSheets,
+            addSourceFileCol,
+            addSourceSheetCol,
+            skipEmptyRows,
+          })
+        }
+        onExecute={() => void handleExecute()}
+        onCancel={() => void handleCancel()}
+        onDismissResult={() => setResult(null)}
+      />
+    </div>
+  );
+};

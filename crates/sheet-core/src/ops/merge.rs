@@ -1,0 +1,495 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, CoreResult};
+use crate::io::reader::read_sheets_source;
+use crate::io::writer::{build_csv_bytes, build_xlsx_bytes, sanitize_filename};
+use crate::model::{
+    CsvWriteOptions, ExcelStyleOptions, InputOptions, OutputFormat, ProgressUpdate, TableData,
+    TaskResult, default_true,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderAlignment {
+    Union,
+    Intersection,
+    Positional,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeOutputMode {
+    SingleSheet,
+    MultiSheet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeConfig {
+    pub alignment: HeaderAlignment,
+    pub output_mode: MergeOutputMode,
+    #[serde(default = "default_xlsx")]
+    pub output_format: OutputFormat,
+    #[serde(default)]
+    pub all_sheets: bool,
+    #[serde(default)]
+    pub add_source_file_col: bool,
+    #[serde(default)]
+    pub add_source_sheet_col: bool,
+    #[serde(default = "default_true")]
+    pub skip_empty_rows: bool,
+    #[serde(default = "default_merged_name")]
+    pub output_name: String,
+    #[serde(default)]
+    pub excel_style: ExcelStyleOptions,
+    #[serde(default)]
+    pub csv_options: CsvWriteOptions,
+}
+
+fn default_xlsx() -> OutputFormat {
+    OutputFormat::Xlsx
+}
+
+fn default_merged_name() -> String {
+    "合并结果".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeSourceHeaderReport {
+    pub file_name: String,
+    pub sheet_name: Option<String>,
+    pub headers: Vec<String>,
+    pub missing_from_union: Vec<String>,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeHeaderReport {
+    pub all_identical: bool,
+    pub union_headers: Vec<String>,
+    pub common_headers: Vec<String>,
+    pub total_rows: usize,
+    pub sources: Vec<MergeSourceHeaderReport>,
+}
+
+pub struct MergeInputItem<R: Read + Seek> {
+    pub reader: R,
+    pub file_name: String,
+    pub options: InputOptions,
+    pub selected_sheets: Option<Vec<String>>,
+}
+
+/// Inspect headers across multiple files/sheets to produce a live Header Health Check report.
+pub fn inspect_merge_sources<R: Read + Seek>(
+    sources: Vec<MergeInputItem<R>>,
+    all_sheets: bool,
+) -> CoreResult<MergeHeaderReport> {
+    let mut loaded: Vec<(String, TableData)> = Vec::new();
+    for item in sources {
+        let sheets = read_sheets_source(
+            item.reader,
+            &item.file_name,
+            &item.options,
+            item.selected_sheets.as_deref(),
+            all_sheets,
+            None,
+        )?;
+        for t in sheets {
+            loaded.push((item.file_name.clone(), t));
+        }
+    }
+
+    if loaded.is_empty() {
+        return Err(CoreError::InvalidConfig("请至少选择一个待合并文件".to_string()));
+    }
+
+    let mut union_headers: Vec<String> = Vec::new();
+    let mut union_set: HashSet<String> = HashSet::new();
+    for (_, t) in &loaded {
+        for h in &t.headers {
+            if union_set.insert(h.clone()) {
+                union_headers.push(h.clone());
+            }
+        }
+    }
+
+    let first_headers = &loaded[0].1.headers;
+    let all_identical = loaded.iter().all(|(_, t)| &t.headers == first_headers);
+
+    let common_headers: Vec<String> = union_headers
+        .iter()
+        .filter(|h| loaded.iter().all(|(_, t)| t.headers.iter().any(|x| x == *h)))
+        .cloned()
+        .collect();
+
+    let mut total_rows = 0usize;
+    let mut reports = Vec::with_capacity(loaded.len());
+    for (file_name, t) in loaded {
+        total_rows += t.rows.len();
+        let present: HashSet<&str> = t.headers.iter().map(|s| s.as_str()).collect();
+        let missing: Vec<String> = union_headers
+            .iter()
+            .filter(|h| !present.contains(h.as_str()))
+            .cloned()
+            .collect();
+        reports.push(MergeSourceHeaderReport {
+            file_name,
+            sheet_name: t.sheet_name,
+            headers: t.headers,
+            missing_from_union: missing,
+            row_count: t.rows.len(),
+        });
+    }
+
+    Ok(MergeHeaderReport {
+        all_identical,
+        union_headers,
+        common_headers,
+        total_rows,
+        sources: reports,
+    })
+}
+
+/// Merge multiple files and/or sheets into a single Excel/CSV file (or multi-sheet Excel).
+pub fn execute_merge<R, F>(
+    sources: Vec<MergeInputItem<R>>,
+    config: &MergeConfig,
+    output_dir: &Path,
+    task_id: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> CoreResult<TaskResult>
+where
+    R: Read + Seek,
+    F: FnMut(ProgressUpdate),
+{
+    let start = Instant::now();
+    let total_inputs = sources.len();
+    if total_inputs == 0 {
+        return Err(CoreError::InvalidConfig("请至少选择一个待合并文件".to_string()));
+    }
+
+    let mut report = |phase: &str, processed: usize, total: Option<usize>, msg: String| {
+        let percent = match total {
+            Some(t) if t > 0 => ((processed as f32 / t as f32) * 100.0).clamp(0.0, 100.0),
+            _ => 0.0,
+        };
+        on_progress(ProgressUpdate {
+            task_id: task_id.to_string(),
+            phase: phase.to_string(),
+            processed,
+            total,
+            percent,
+            message: msg,
+        });
+    };
+
+    let mut loaded: Vec<(String, TableData)> = Vec::new();
+    for (idx, item) in sources.into_iter().enumerate() {
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::Relaxed) {
+                return Err(CoreError::Cancelled);
+            }
+        }
+        report(
+            "reading",
+            idx,
+            Some(total_inputs),
+            format!("正在读取 ({}/{}) {}", idx + 1, total_inputs, item.file_name),
+        );
+        let sheets = read_sheets_source(
+            item.reader,
+            &item.file_name,
+            &item.options,
+            item.selected_sheets.as_deref(),
+            config.all_sheets,
+            cancel,
+        )?;
+        for t in sheets {
+            loaded.push((item.file_name.clone(), t));
+        }
+    }
+
+    if loaded.is_empty() {
+        return Err(CoreError::InvalidConfig("没有读取到可合并的表格数据".to_string()));
+    }
+
+    fs::create_dir_all(output_dir)?;
+    let out_stem = sanitize_filename(&config.output_name);
+
+    match config.output_mode {
+        MergeOutputMode::MultiSheet => {
+            let mut sheets_out = Vec::with_capacity(loaded.len());
+            let mut total_rows = 0usize;
+
+            for (file_name, table) in loaded {
+                let mut rows = table.rows;
+                if config.skip_empty_rows {
+                    rows.retain(|r| r.iter().any(|c| !c.trim().is_empty()));
+                }
+                total_rows += rows.len();
+                let label = match &table.sheet_name {
+                    Some(sn) if total_inputs == 1 => sn.clone(),
+                    Some(sn) => {
+                        let base = Path::new(&file_name)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or(file_name.clone());
+                        format!("{base}_{sn}")
+                    }
+                    None => Path::new(&file_name)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or(file_name.clone()),
+                };
+                sheets_out.push((label, table.headers, rows));
+            }
+
+            let out_file = format!("{out_stem}.xlsx");
+            let full_path = output_dir.join(&out_file);
+            let bytes = build_xlsx_bytes(&sheets_out, &config.excel_style)?;
+            fs::write(&full_path, bytes)?;
+
+            report("done", total_rows, Some(total_rows), "合并完成".to_string());
+            Ok(TaskResult {
+                output_path: full_path.to_string_lossy().into_owned(),
+                is_zip: false,
+                generated_files: vec![out_file],
+                total_rows,
+                group_count: sheets_out.len(),
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                summary: format!(
+                    "已汇集 {} 个来源为多工作表 Excel，共 {} 行",
+                    sheets_out.len(),
+                    total_rows
+                ),
+            })
+        }
+        MergeOutputMode::SingleSheet => {
+            // Compute target column list
+            let base_headers: Vec<String> = match config.alignment {
+                HeaderAlignment::Union => {
+                    let mut union = Vec::new();
+                    let mut seen = HashSet::new();
+                    for (_, t) in &loaded {
+                        for h in &t.headers {
+                            if seen.insert(h.clone()) {
+                                union.push(h.clone());
+                            }
+                        }
+                    }
+                    union
+                }
+                HeaderAlignment::Intersection => {
+                    let mut common = Vec::new();
+                    let mut seen = HashSet::new();
+                    for h in &loaded[0].1.headers {
+                        if seen.insert(h.clone())
+                            && loaded.iter().all(|(_, t)| t.headers.iter().any(|x| x == h))
+                        {
+                            common.push(h.clone());
+                        }
+                    }
+                    if common.is_empty() {
+                        return Err(CoreError::InvalidConfig(
+                            "所选表格没有共同列名，无法按交集对齐，请改用「并集对齐」或「按位置拼接」"
+                                .to_string(),
+                        ));
+                    }
+                    common
+                }
+                HeaderAlignment::Positional => {
+                    let max_cols = loaded.iter().map(|(_, t)| t.headers.len()).max().unwrap_or(0);
+                    let mut hdrs = loaded[0].1.headers.clone();
+                    for i in hdrs.len()..max_cols {
+                        hdrs.push(format!("列_{}", i + 1));
+                    }
+                    hdrs
+                }
+            };
+
+            let mut final_headers = Vec::new();
+            if config.add_source_file_col {
+                final_headers.push("来源文件".to_string());
+            }
+            if config.add_source_sheet_col {
+                final_headers.push("来源工作表".to_string());
+            }
+            final_headers.extend(base_headers.iter().cloned());
+
+            let source_count = loaded.len();
+            let mut merged_rows: Vec<Vec<String>> = Vec::new();
+
+            for (file_name, table) in loaded {
+                let sheet_label = table.sheet_name.clone().unwrap_or_default();
+                let col_map: Vec<Option<usize>> = match config.alignment {
+                    HeaderAlignment::Positional => (0..base_headers.len()).map(Some).collect(),
+                    HeaderAlignment::Union | HeaderAlignment::Intersection => base_headers
+                        .iter()
+                        .map(|h| table.headers.iter().position(|x| x == h))
+                        .collect(),
+                };
+
+                for (r_idx, row) in table.rows.into_iter().enumerate() {
+                    if let Some(flag) = cancel {
+                        if r_idx % 2048 == 0 && flag.load(Ordering::Relaxed) {
+                            return Err(CoreError::Cancelled);
+                        }
+                    }
+                    if config.skip_empty_rows && row.iter().all(|c| c.trim().is_empty()) {
+                        continue;
+                    }
+                    let mut out_row = Vec::with_capacity(final_headers.len());
+                    if config.add_source_file_col {
+                        out_row.push(file_name.clone());
+                    }
+                    if config.add_source_sheet_col {
+                        out_row.push(sheet_label.clone());
+                    }
+                    for pos_opt in &col_map {
+                        let val = pos_opt
+                            .and_then(|pos| row.get(pos))
+                            .cloned()
+                            .unwrap_or_default();
+                        out_row.push(val);
+                    }
+                    merged_rows.push(out_row);
+                }
+            }
+
+            let total_rows = merged_rows.len();
+            report(
+                "writing",
+                total_rows,
+                Some(total_rows),
+                format!("正在写出合并结果（{total_rows} 行）…"),
+            );
+
+            let (out_file, bytes) = match config.output_format {
+                OutputFormat::Xlsx => (
+                    format!("{out_stem}.xlsx"),
+                    build_xlsx_bytes(
+                        &[("合并结果".to_string(), final_headers, merged_rows)],
+                        &config.excel_style,
+                    )?,
+                ),
+                OutputFormat::Csv | OutputFormat::Txt => {
+                    let ext = if config.output_format == OutputFormat::Txt {
+                        "txt"
+                    } else {
+                        "csv"
+                    };
+                    (
+                        format!("{out_stem}.{ext}"),
+                        build_csv_bytes(&final_headers, &merged_rows, &config.csv_options)?,
+                    )
+                }
+            };
+
+            let full_path = output_dir.join(&out_file);
+            fs::write(&full_path, bytes)?;
+            report("done", total_rows, Some(total_rows), "合并完成".to_string());
+
+            Ok(TaskResult {
+                output_path: full_path.to_string_lossy().into_owned(),
+                is_zip: false,
+                generated_files: vec![out_file],
+                total_rows,
+                group_count: source_count,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                summary: format!("已将 {source_count} 个来源合并为 1 张表，共 {total_rows} 行"),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::io::reader::preview_path;
+
+    #[test]
+    fn inspects_and_merges_mismatched_headers_by_union() {
+        let csv_a = "姓名,金额\n张三,100\n";
+        let csv_b = "金额,姓名,备注\n200,李四,补缴\n";
+
+        let report = inspect_merge_sources(
+            vec![
+                MergeInputItem {
+                    reader: Cursor::new(csv_a.as_bytes()),
+                    file_name: "a.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+                MergeInputItem {
+                    reader: Cursor::new(csv_b.as_bytes()),
+                    file_name: "b.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+        assert!(!report.all_identical);
+        assert_eq!(report.union_headers, vec!["姓名", "金额", "备注"]);
+        assert_eq!(report.common_headers, vec!["姓名", "金额"]);
+
+        let dir = tempdir().unwrap();
+        let cfg = MergeConfig {
+            alignment: HeaderAlignment::Union,
+            output_mode: MergeOutputMode::SingleSheet,
+            output_format: OutputFormat::Xlsx,
+            all_sheets: false,
+            add_source_file_col: true,
+            add_source_sheet_col: false,
+            skip_empty_rows: true,
+            output_name: "月度汇总".to_string(),
+            excel_style: ExcelStyleOptions::default(),
+            csv_options: CsvWriteOptions::default(),
+        };
+
+        let res = execute_merge(
+            vec![
+                MergeInputItem {
+                    reader: Cursor::new(csv_a.as_bytes()),
+                    file_name: "a.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+                MergeInputItem {
+                    reader: Cursor::new(csv_b.as_bytes()),
+                    file_name: "b.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+            ],
+            &cfg,
+            dir.path(),
+            "m1",
+            None,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.total_rows, 2);
+        let preview = preview_path(Path::new(&res.output_path), &InputOptions::default()).unwrap();
+        assert_eq!(preview.columns[0].name, "来源文件");
+        assert_eq!(preview.rows[0], vec!["a.csv", "张三", "100", ""]);
+        assert_eq!(preview.rows[1], vec!["b.csv", "李四", "200", "补缴"]);
+    }
+}

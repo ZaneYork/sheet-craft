@@ -1,0 +1,23 @@
+# 旧版参考归档，不入仓库
+legacy/
+
+# Rust / Cargo
+target/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Tauri / Android 构建产物
+src-tauri/target/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/local.properties
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.local
