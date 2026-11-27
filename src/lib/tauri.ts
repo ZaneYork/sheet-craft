@@ -5,8 +5,10 @@ import type {
   CleanConfig,
   CleanPreviewResult,
   CleanStep,
+  ContextMenuStatus,
   ConvertConfig,
   InputOptions,
+  LaunchAction,
   MergeConfig,
   MergeHeaderReport,
   MergeSourceDto,
@@ -44,6 +46,61 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
     };
   }
   return invoke<PlatformInfo>("get_platform_info");
+}
+
+export async function takePendingLaunchAction(): Promise<LaunchAction | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LaunchAction | null>("take_pending_launch_action");
+}
+
+export async function listenLaunchActionReady(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("launch-action-ready", () => handler());
+}
+
+interface AndroidBridgeWindow extends Window {
+  __SHEETCRAFT_ANDROID__?: {
+    takePendingIntentFiles?: () => string;
+  };
+}
+
+/** Pull any pending file(s) received via Android ACTION_VIEW / ACTION_SEND / ACTION_SEND_MULTIPLE Intent. */
+export function takeAndroidIntentAction(): LaunchAction | null {
+  if (typeof window === "undefined") return null;
+  const bridge = (window as AndroidBridgeWindow).__SHEETCRAFT_ANDROID__;
+  if (!bridge?.takePendingIntentFiles) return null;
+  try {
+    const raw = bridge.takePendingIntentFiles();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { action?: string; files?: string[] };
+    const files = Array.isArray(parsed.files)
+      ? parsed.files.filter((f): f is string => typeof f === "string" && f.length > 0)
+      : [];
+    if (files.length === 0) return null;
+    const isMulti = parsed.action === "send_multiple" || files.length > 1;
+    return {
+      module: isMulti ? "merge" : null,
+      pickAction: !isMulti,
+      files,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getContextMenuStatus(): Promise<ContextMenuStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ContextMenuStatus>("get_context_menu_status");
+}
+
+export async function installContextMenu(): Promise<ContextMenuStatus> {
+  return invoke<ContextMenuStatus>("install_context_menu");
+}
+
+export async function uninstallContextMenu(): Promise<ContextMenuStatus> {
+  return invoke<ContextMenuStatus>("uninstall_context_menu");
 }
 
 export async function pickTableFiles(multiple = false): Promise<string[]> {

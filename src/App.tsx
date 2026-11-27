@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
+  ContextMenuStatus,
   InputOptions,
+  LaunchAction,
   LoadedFileState,
   ModuleId,
   PlatformInfo,
@@ -11,17 +13,25 @@ import type {
 import {
   deletePreset,
   exportPresetsJson,
+  getContextMenuStatus,
   getPlatformInfo,
   importPresetsJson,
+  installContextMenu,
   isTauriRuntime,
+  listenLaunchActionReady,
   listPresets,
   pickTableFiles,
   previewFile,
   savePreset,
+  takeAndroidIntentAction,
+  takePendingLaunchAction,
+  uninstallContextMenu,
 } from "@/lib/tauri";
 import { LayoutShell } from "@/components/LayoutShell";
 import { PresetDrawer } from "@/components/PresetDrawer";
 import { UpdateModal } from "@/components/UpdateModal";
+import { ContextMenuModal } from "@/components/ContextMenuModal";
+import { QuickActionModal } from "@/components/QuickActionModal";
 import {
   checkForUpdates,
   getCurrentAppVersion,
@@ -70,6 +80,10 @@ export function App() {
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [contextMenuStatus, setContextMenuStatus] = useState<ContextMenuStatus | null>(null);
+  const [contextMenuBusy, setContextMenuBusy] = useState(false);
+  const [quickActionFiles, setQuickActionFiles] = useState<string[]>([]);
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
 
   const showToast = useCallback((text: string, isError = false) => {
@@ -124,6 +138,7 @@ export function App() {
   useEffect(() => {
     getCurrentAppVersion().then(setAppVersion).catch(() => {});
     listPresets().then(setPresets).catch(() => {});
+    getContextMenuStatus().then(setContextMenuStatus).catch(() => {});
     let silentTimer: number | undefined;
     getPlatformInfo()
       .then((info) => {
@@ -224,6 +239,137 @@ export function App() {
   const handleClearFile = useCallback(() => {
     setFile(null);
   }, []);
+
+  const applyLaunchAction = useCallback(
+    (action: LaunchAction | null) => {
+      if (!action) return;
+      const { module: targetModule, pickAction, files: incoming } = action;
+
+      // Explicit module from desktop cascading context menu or Android multi-file share
+      if (targetModule) {
+        setActiveModule(targetModule);
+        if (targetModule === "merge" && incoming.length > 0) {
+          setMergeFiles((prev) => {
+            const next = [...prev];
+            for (const f of incoming) {
+              if (!next.includes(f)) next.push(f);
+            }
+            return next;
+          });
+          showToast(`已将 ${incoming.length} 个文件加入智能合并队列`);
+        } else if (incoming.length > 0) {
+          void loadPath(incoming[0]);
+        }
+        return;
+      }
+
+      if (incoming.length === 0) return;
+
+      // Multi-file launch without explicit module: go straight to Merge unless pickAction requested
+      if (incoming.length > 1 && !pickAction) {
+        setActiveModule("merge");
+        setMergeFiles((prev) => {
+          const next = [...prev];
+          for (const f of incoming) {
+            if (!next.includes(f)) next.push(f);
+          }
+          return next;
+        });
+        showToast(`已导入 ${incoming.length} 个文件至智能合并队列`);
+        return;
+      }
+
+      // Single-entry quick action (macOS Finder Quick Action / Open With / Android Intent)
+      if (pickAction) {
+        setQuickActionFiles(incoming);
+        return;
+      }
+
+      void loadPath(incoming[0]);
+    },
+    [loadPath, showToast]
+  );
+
+  // Consume startup & runtime launch actions (Desktop CLI / Single-Instance / macOS Opened / Android Intent)
+  useEffect(() => {
+    const consumeDesktop = () => {
+      void takePendingLaunchAction()
+        .then(applyLaunchAction)
+        .catch(() => {});
+    };
+
+    const consumeAndroid = () => {
+      const intentAction = takeAndroidIntentAction();
+      if (intentAction) {
+        applyLaunchAction(intentAction);
+      }
+    };
+
+    consumeDesktop();
+    consumeAndroid();
+
+    let unlisten: (() => void) | undefined;
+    listenLaunchActionReady(consumeDesktop)
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    window.addEventListener("sheetcraft-android-intent", consumeAndroid);
+    return () => {
+      unlisten?.();
+      window.removeEventListener("sheetcraft-android-intent", consumeAndroid);
+    };
+  }, [applyLaunchAction]);
+
+  const handleSelectQuickActionModule = (modId: ModuleId) => {
+    const filesToOpen = quickActionFiles;
+    setQuickActionFiles([]);
+    setActiveModule(modId);
+    if (modId === "merge") {
+      setMergeFiles((prev) => {
+        const next = [...prev];
+        for (const f of filesToOpen) {
+          if (!next.includes(f)) next.push(f);
+        }
+        return next;
+      });
+      showToast(`已将 ${filesToOpen.length} 个文件加入智能合并队列`);
+    } else if (filesToOpen.length > 0) {
+      void loadPath(filesToOpen[0]);
+    }
+  };
+
+  const handleOpenContextMenuModal = () => {
+    setContextMenuOpen(true);
+    getContextMenuStatus().then(setContextMenuStatus).catch(() => {});
+  };
+
+  const handleInstallContextMenu = async () => {
+    setContextMenuBusy(true);
+    try {
+      const next = await installContextMenu();
+      setContextMenuStatus(next);
+      showToast("已成功注册桌面右键快捷菜单");
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setContextMenuBusy(false);
+    }
+  };
+
+  const handleUninstallContextMenu = async () => {
+    setContextMenuBusy(true);
+    try {
+      const next = await uninstallContextMenu();
+      setContextMenuStatus(next);
+      showToast("已卸载桌面右键快捷菜单");
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setContextMenuBusy(false);
+    }
+  };
 
   const handleChangeInputOptions = useCallback(
     (patch: Partial<InputOptions>) => {
@@ -326,6 +472,8 @@ export function App() {
       onCycleTheme={handleCycleTheme}
       presetCount={presets.length}
       onOpenPresets={() => setPresetDrawerOpen(true)}
+      contextMenuInstalled={Boolean(contextMenuStatus?.installed)}
+      onOpenContextMenu={handleOpenContextMenuModal}
       appVersion={appVersion}
       hasUpdate={Boolean(updateInfo?.hasUpdate)}
       onOpenUpdates={handleOpenUpdates}
@@ -433,6 +581,21 @@ export function App() {
         onClose={() => setUpdateModalOpen(false)}
         onRecheck={() => void runUpdateCheck(platform.os, false)}
         onNotify={showToast}
+      />
+
+      <ContextMenuModal
+        open={contextMenuOpen}
+        status={contextMenuStatus}
+        busy={contextMenuBusy}
+        onClose={() => setContextMenuOpen(false)}
+        onInstall={() => void handleInstallContextMenu()}
+        onUninstall={() => void handleUninstallContextMenu()}
+      />
+
+      <QuickActionModal
+        files={quickActionFiles}
+        onSelectModule={handleSelectQuickActionModule}
+        onClose={() => setQuickActionFiles([])}
       />
 
       {toast && (

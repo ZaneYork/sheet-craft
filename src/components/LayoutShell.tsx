@@ -9,6 +9,7 @@ import {
   Menu,
   Monitor,
   Moon,
+  MousePointerClick,
   PanelLeftClose,
   PanelLeftOpen,
   Scissors,
@@ -128,6 +129,8 @@ interface LayoutShellProps {
   onCycleTheme: () => void;
   presetCount: number;
   onOpenPresets: () => void;
+  contextMenuInstalled?: boolean;
+  onOpenContextMenu?: () => void;
   appVersion: string;
   hasUpdate: boolean;
   onOpenUpdates: () => void;
@@ -142,6 +145,8 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   onCycleTheme,
   presetCount,
   onOpenPresets,
+  contextMenuInstalled = false,
+  onOpenContextMenu,
   appVersion,
   hasUpdate,
   onOpenUpdates,
@@ -273,6 +278,33 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
               </>
             )}
           </button>
+
+          {!platform.isMobile && onOpenContextMenu && (
+            <button
+              type="button"
+              onClick={onOpenContextMenu}
+              title={collapsed ? "桌面右键菜单" : undefined}
+              className={`w-full flex items-center gap-2.5 rounded-lg text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer ${
+                collapsed ? "justify-center h-9 px-0" : "px-2.5 py-2"
+              }`}
+            >
+              <MousePointerClick className="w-4 h-4 shrink-0" />
+              {!collapsed && (
+                <>
+                  <span className="flex-1 text-left">右键菜单</span>
+                  <span
+                    className={`text-[10.5px] px-1.5 py-0.5 rounded-full ${
+                      contextMenuInstalled
+                        ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                        : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {contextMenuInstalled ? "已启用" : "未启用"}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
 
           <button
             type="button"

@@ -13,7 +13,7 @@
 5. **双表核对**：可视化 VLOOKUP 关联补列与财务对账，支持副表前置筛选、多笔流水汇总与容差比对，提供 4 维统计看板并一键导出多 Sheet 核对报告。
 6. **校验汇总**：内置 18 位大陆身份证校验码精校、手机号/邮箱/非空/数值范围/正则查错，以及支持**多值单元格按分隔符展开**的交叉透视汇总（自动附加合计行）。
 
-另附 **预设方案系统**：支持全 6 大模块规则保存、一键回填与 JSON 导入导出分享。
+另附 **预设方案系统**（全 6 大模块规则保存、一键回填与 JSON 导入导出分享）、**桌面端右键级联菜单**（单一入口「用 SheetCraft 处理」展开 6 大功能二级菜单，支持一键注册/卸载，无需管理员权限）与 **Android 系统 Intent 集成**（支持微信/文件管理器「打开方式」与单/多文件「分享给 SheetCraft」）。
 
 ---
 
@@ -50,6 +50,9 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 
 # 首次初始化 Android 工程（生成 src-tauri/gen/android）
 npm run tauri android init
+
+# 注入 Android Intent 过滤规则与 MainActivity 桥接
+node scripts/patch-android-project.mjs
 
 # 构建 Android APK / AAB
 npm run tauri android build

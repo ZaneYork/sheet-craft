@@ -73,6 +73,21 @@ export interface PlatformInfo {
   defaultZipMultiFile: boolean;
 }
 
+export interface LaunchAction {
+  module: ModuleId | null;
+  pickAction: boolean;
+  files: string[];
+}
+
+export interface ContextMenuStatus {
+  supported: boolean;
+  installed: boolean;
+  platform: string;
+  menuEntryLabel: string;
+  subItems: string[];
+  detail: string;
+}
+
 export interface PresetItem {
   id: string;
   name: string;

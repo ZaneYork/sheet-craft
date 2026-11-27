@@ -4,12 +4,35 @@ use std::path::PathBuf;
 use sheet_core::{InputOptions, PresetItem, TablePreview, preview_source};
 use tauri::{AppHandle, Manager, State};
 
+use crate::platform::context_menu::{
+    self, ContextMenuStatus,
+};
 use crate::platform::{PlatformInfo, current_platform_info, open_readable_file};
-use crate::state::AppState;
+use crate::state::{AppState, LaunchAction};
 
 #[tauri::command]
 pub fn get_platform_info() -> PlatformInfo {
     current_platform_info()
+}
+
+#[tauri::command]
+pub fn take_pending_launch_action(state: State<'_, AppState>) -> Option<LaunchAction> {
+    state.take_launch_action()
+}
+
+#[tauri::command]
+pub fn get_context_menu_status() -> ContextMenuStatus {
+    context_menu::get_context_menu_status()
+}
+
+#[tauri::command]
+pub fn install_context_menu() -> Result<ContextMenuStatus, String> {
+    context_menu::install_context_menu()
+}
+
+#[tauri::command]
+pub fn uninstall_context_menu() -> Result<ContextMenuStatus, String> {
+    context_menu::uninstall_context_menu()
 }
 
 #[tauri::command]

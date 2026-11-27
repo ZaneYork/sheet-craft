@@ -147,6 +147,7 @@ jobs:
       - name: Initialize & Build Tauri Android APK
         run: |
           npx tauri android init --ci --skip-targets-install
+          node scripts/patch-android-project.mjs
           npx tauri icon src-tauri/icons/icon-manifest.json
           rm -rf src-tauri/gen/android/app/src/main/res/mipmap-*
           cp -rf src-tauri/icons/android/mipmap-* src-tauri/gen/android/app/src/main/res/

@@ -1,5 +1,6 @@
+pub mod context_menu;
+
 use std::fs::File;
-#[cfg(not(target_os = "android"))]
 use std::path::Path;
 
 use serde::Serialize;
@@ -90,6 +91,20 @@ pub fn open_readable_file(
     {
         use std::str::FromStr;
         use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+
+        // Local cached files (e.g. copied from Android Intent ACTION_VIEW / ACTION_SEND into cacheDir)
+        if !path_or_uri.contains("://") {
+            let path = Path::new(path_or_uri);
+            let file = File::open(path).map_err(|e| format!("无法打开所选文件：{e}"))?;
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let name = fallback_name
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| path.file_name().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "表格文件".to_string());
+            return Ok((file, name, size));
+        }
 
         let fp = FilePath::from_str(path_or_uri)
             .map_err(|e| format!("无效的文件路径：{e}"))?;
