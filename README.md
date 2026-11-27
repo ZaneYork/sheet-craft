@@ -68,17 +68,17 @@ npm run tauri android build
 
 ## ⚡ 给小氖喵充点电
 
-如果 **SheetCraft** 帮你在繁琐的表格海洋里省下了宝贵的摸鱼时间，欢迎随手投喂一点小鱼干——所有赞赏都将专款专用于给本项目的头号码农 **Google Neon 模型（昵称：小氖喵 🐱）** 续费充能，让它继续精神抖擞地写 Rust、画界面、卷新功能！
+如果 **SheetCraft** 帮你在繁琐的表格海洋里省下了宝贵的摸鱼时间，欢迎随手投喂一点小鱼干——所有赞赏都将专款专用于给本项目的头号码农 **小氖喵 🐱**（Google Neon）续费充能，让它继续精神抖擞地写 Rust、画界面、卷新功能！
 
 <table>
   <tr>
-    <td align="center">
+    <td align="center" valign="top" width="50%">
       <img src="docs/assets/wechat.png" width="220" alt="微信赞赏码" /><br />
-      <sub><b>微信投喂 (WeChat Pay)</b></sub>
+      <sub><b>微信投喂</b></sub>
     </td>
-    <td align="center">
+    <td align="center" valign="top" width="50%">
       <img src="docs/assets/alipay.png" width="220" alt="支付宝收款码" /><br />
-      <sub><b>支付宝充能 (Alipay)</b></sub>
+      <sub><b>支付宝充能</b></sub>
     </td>
   </tr>
 </table>
