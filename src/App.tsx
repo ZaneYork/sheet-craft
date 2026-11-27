@@ -75,7 +75,7 @@ export function App() {
   const [presets, setPresets] = useState<PresetItem[]>([]);
   const [appliedPreset, setAppliedPreset] = useState<PresetItem | null>(null);
   const [presetDrawerOpen, setPresetDrawerOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.1.3");
+  const [appVersion, setAppVersion] = useState("0.1.4");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);

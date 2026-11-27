@@ -26,12 +26,12 @@ export interface UpdateCheckResult {
 
 export async function getCurrentAppVersion(): Promise<string> {
   if (!isTauriRuntime()) {
-    return "0.1.3";
+    return "0.1.4";
   }
   try {
     return await getVersion();
   } catch {
-    return "0.1.3";
+    return "0.1.4";
   }
 }
 
