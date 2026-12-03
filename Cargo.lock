@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "calamine",
  "chardetng",
@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-craft"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "serde",
@@ -3525,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-linux-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "serde",

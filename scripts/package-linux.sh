@@ -5,10 +5,10 @@ set -euo pipefail
 # musl SheetCraft binary (`crates/sheet-linux-web`).
 #
 # Usage:
-#   bash scripts/package-linux.sh <binary_path> <version> <arch: x86_64|aarch64> <out_dir>
+#   bash scripts/package-linux.sh <binary_path> <version> <arch: x86_64|aarch64|arm64> <out_dir>
 
 if [ "$#" -lt 4 ]; then
-  echo "Usage: $0 <binary_path> <version> <arch: x86_64|aarch64> <out_dir>" >&2
+  echo "Usage: $0 <binary_path> <version> <arch: x86_64|aarch64|arm64> <out_dir>" >&2
   exit 1
 fi
 
@@ -20,13 +20,13 @@ OUT_DIR="$4"
 case "$ARCH" in
   x86_64|amd64)
     DEB_ARCH="amd64"
-    RPM_ARCH="x86_64"
-    TAR_ARCH="x86_64"
+    RPM_TARGET="x86_64"
+    OUT_ARCH="x86_64"
     ;;
   aarch64|arm64)
     DEB_ARCH="arm64"
-    RPM_ARCH="aarch64"
-    TAR_ARCH="aarch64"
+    RPM_TARGET="aarch64"
+    OUT_ARCH="arm64"
     ;;
   *)
     echo "Unsupported architecture: $ARCH" >&2
@@ -161,10 +161,10 @@ install -m 0644 "${REPO_ROOT}/src-tauri/icons/128x128@2x.png" %{buildroot}/usr/s
 /usr/share/icons/hicolor/256x256/apps/${APP_ID}.png
 EOF
 
-  rpmbuild --define "_topdir $RPM_TOP" --target "$RPM_ARCH" -bb "$SPEC_FILE"
+  rpmbuild --define "_topdir $RPM_TOP" --target "$RPM_TARGET" -bb "$SPEC_FILE"
   RPM_BUILT="$(find "$RPM_TOP/RPMS" -name '*.rpm' | head -n 1)"
   if [ -n "$RPM_BUILT" ]; then
-    RPM_OUT="$OUT_DIR/SheetCraft-${VERSION}-1.${RPM_ARCH}.rpm"
+    RPM_OUT="$OUT_DIR/SheetCraft_${VERSION}_linux_${OUT_ARCH}.rpm"
     cp "$RPM_BUILT" "$RPM_OUT"
     echo "Built RPM: $RPM_OUT"
   fi
@@ -173,7 +173,7 @@ fi
 # ----------------------------------------------------------------------------
 # 3. Build portable zero-dependency .tar.gz archive
 # ----------------------------------------------------------------------------
-TAR_NAME="SheetCraft_${VERSION}_linux_${TAR_ARCH}"
+TAR_NAME="SheetCraft_${VERSION}_linux_${OUT_ARCH}"
 TAR_ROOT="$WORK_DIR/$TAR_NAME"
 mkdir -p "$TAR_ROOT"
 install -m 0755 "$BIN_PATH" "$TAR_ROOT/sheet-craft"
@@ -203,7 +203,7 @@ EOF
 chmod 0755 "$TAR_ROOT/install-desktop.sh"
 
 cat > "$TAR_ROOT/README.txt" <<EOF
-SheetCraft ${VERSION} (Linux ${TAR_ARCH} 静态绿色便携版)
+SheetCraft ${VERSION} (Linux ${OUT_ARCH} 静态绿色便携版)
 
 特性：
 - 纯静态 musl 编译，零 glibc / WebKitGTK / GTK3 依赖，通吃统信 UOS 20/25、银河麒麟 V10/V11、openEuler、Ubuntu、Debian 等所有 Linux 发行版。

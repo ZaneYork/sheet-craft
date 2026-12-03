@@ -35,14 +35,22 @@ const CHROMIUM_CANDIDATES: &[&str] = &[
     "vivaldi",
 ];
 
-pub fn lock_file_path() -> PathBuf {
+fn app_cache_root() -> PathBuf {
     let base = env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(env::temp_dir);
-    base.join("cn.zaneyork.sheetcraft").join("instance.lock")
+    base.join("cn.zaneyork.sheetcraft")
+}
+
+pub fn lock_file_path() -> PathBuf {
+    app_cache_root().join("instance.lock")
+}
+
+fn persistent_profile_dir() -> PathBuf {
+    app_cache_root().join("browser-profile")
 }
 
 /// If another SheetCraft instance is already running, forward the launch action to it and return true.
@@ -122,29 +130,40 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 
 pub struct BrowserHandle {
     pub child: Option<Child>,
-    pub temp_profile: Option<PathBuf>,
     pub started_at: Instant,
 }
 
-impl BrowserHandle {
-    pub fn cleanup(&self) {
-        if let Some(dir) = &self.temp_profile {
-            let _ = fs::remove_dir_all(dir);
-        }
+/// Pre-seed Chromium sentinel/preferences files and clear stale crash locks
+/// so the browser skips first-run agreements, welcome dialogs, and keyring popups.
+fn prepare_persistent_profile(profile_dir: &Path) {
+    let default_dir = profile_dir.join("Default");
+    let _ = fs::create_dir_all(&default_dir);
+
+    let first_run = profile_dir.join("First Run");
+    if !first_run.exists() {
+        let _ = fs::write(&first_run, b"");
+    }
+
+    let prefs = default_dir.join("Preferences");
+    if !prefs.exists() {
+        let initial_prefs = r#"{"browser":{"has_seen_welcome_page":true,"check_default_browser":false},"distribution":{"skip_first_run_ui":true,"suppress_first_run_bubble":true,"do_not_create_desktop_shortcuts":true,"do_not_launch_chrome":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}"#;
+        let _ = fs::write(&prefs, initial_prefs);
+    }
+
+    // Safe to remove stale Singleton* files because single-instance lock already verified no active instance.
+    for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let _ = fs::remove_file(profile_dir.join(stale));
     }
 }
 
-/// Launch the UI in an isolated Chromium `--app` window if available, else fall back to `xdg-open`.
+/// Launch the UI in an isolated persistent Chromium `--app` window if available, else fall back to `xdg-open`.
 pub fn launch_browser_window(url: &str) -> BrowserHandle {
     let started_at = Instant::now();
+    let profile_dir = persistent_profile_dir();
 
     for candidate in CHROMIUM_CANDIDATES {
         if let Some(bin) = find_in_path(candidate) {
-            let profile_dir = env::temp_dir().join(format!(
-                "sheetcraft-browser-{}",
-                std::process::id()
-            ));
-            let _ = fs::create_dir_all(&profile_dir);
+            prepare_persistent_profile(&profile_dir);
 
             let child = Command::new(&bin)
                 .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -154,6 +173,11 @@ pub fn launch_browser_window(url: &str) -> BrowserHandle {
                 .arg("--new-window")
                 .arg("--no-first-run")
                 .arg("--no-default-browser-check")
+                .arg("--disable-sync")
+                .arg("--disable-session-crashed-bubble")
+                .arg("--noerrdialogs")
+                .arg("--password-store=basic")
+                .arg("--disable-features=Translate,OptimizationHints")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
@@ -161,11 +185,9 @@ pub fn launch_browser_window(url: &str) -> BrowserHandle {
             if let Ok(child) = child {
                 return BrowserHandle {
                     child: Some(child),
-                    temp_profile: Some(profile_dir),
                     started_at,
                 };
             }
-            let _ = fs::remove_dir_all(&profile_dir);
         }
     }
 
@@ -183,7 +205,6 @@ pub fn launch_browser_window(url: &str) -> BrowserHandle {
 
     BrowserHandle {
         child: None,
-        temp_profile: None,
         started_at,
     }
 }
@@ -246,7 +267,6 @@ pub fn run_lifecycle_watchdog(state: Arc<AppState>, mut browser: BrowserHandle) 
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    browser.cleanup();
     remove_instance_lock();
     // Clean temporary uploads from this session if directory is empty or stale
     let _ = cleanup_temp_uploads();
@@ -259,4 +279,32 @@ fn cleanup_temp_uploads() -> std::io::Result<()> {
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepares_persistent_browser_profile_and_clears_stale_locks() {
+        let root = env::temp_dir().join(format!("sheetcraft-profile-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SingletonLock"), b"stale").unwrap();
+        fs::write(root.join("SingletonSocket"), b"stale").unwrap();
+        fs::write(root.join("SingletonCookie"), b"stale").unwrap();
+
+        prepare_persistent_profile(&root);
+
+        assert!(root.join("First Run").is_file());
+        let prefs_raw = fs::read_to_string(root.join("Default").join("Preferences")).unwrap();
+        let prefs: serde_json::Value = serde_json::from_str(&prefs_raw).unwrap();
+        assert_eq!(prefs["browser"]["has_seen_welcome_page"], serde_json::json!(true));
+        assert_eq!(prefs["profile"]["exit_type"], serde_json::json!("Normal"));
+        assert!(!root.join("SingletonLock").exists());
+        assert!(!root.join("SingletonSocket").exists());
+        assert!(!root.join("SingletonCookie").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

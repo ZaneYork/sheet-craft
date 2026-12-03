@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.4)"
+        description: "Release tag (e.g. v0.1.5)"
         required: true
-        default: "v0.1.4"
+        default: "v0.1.5"
       android_only:
         description: "Only build & upload Android APK to existing release"
         type: boolean
@@ -77,8 +77,8 @@ jobs:
             - **Windows (x64)**：`.msi` 或 `-setup.exe`
             - **macOS (Apple Silicon / M 芯片)**：`aarch64.dmg`
             - **macOS (Intel)**：`x64.dmg`
-            - **Linux (x64 / 海光 / 兆芯，零依赖静态版)**：`amd64.deb` / `x86_64.rpm` / `linux_x86_64.tar.gz`（免 glibc 高版本与 WebKitGTK 依赖，兼容统信 UOS 20/25、银河麒麟 V10/V11 及各主流 Linux）
-            - **Linux (ARM64 / 飞腾 / 鲲鹏，零依赖静态版)**：`arm64.deb` / `aarch64.rpm` / `linux_aarch64.tar.gz`
+            - **Linux (x64 / 海光 / 兆芯，零依赖静态版)**：`amd64.deb` / `linux_x86_64.rpm` / `linux_x86_64.tar.gz`（免 glibc 高版本与 WebKitGTK 依赖，兼容统信 UOS 20/25、银河麒麟 V10/V11 及各主流 Linux）
+            - **Linux (ARM64 / 飞腾 / 鲲鹏，零依赖静态版)**：`arm64.deb` / `linux_arm64.rpm` / `linux_arm64.tar.gz`
             - **Android (arm64)**：`SheetCraft-android-arm64.apk`
           releaseDraft: false
           prerelease: false
@@ -96,10 +96,10 @@ jobs:
             platform: ubuntu-22.04
             rust_target: x86_64-unknown-linux-musl
             arch: x86_64
-          - label: Linux aarch64 (musl)
+          - label: Linux arm64 (musl)
             platform: ubuntu-22.04-arm
             rust_target: aarch64-unknown-linux-musl
-            arch: aarch64
+            arch: arm64
     runs-on: ${{ matrix.platform }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
