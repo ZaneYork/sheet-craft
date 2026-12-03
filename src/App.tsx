@@ -17,6 +17,8 @@ import {
   getPlatformInfo,
   importPresetsJson,
   installContextMenu,
+  isLocalWebRuntime,
+  isNativeTauri,
   isTauriRuntime,
   listenLaunchActionReady,
   listPresets,
@@ -26,6 +28,7 @@ import {
   takeAndroidIntentAction,
   takePendingLaunchAction,
   uninstallContextMenu,
+  uploadLocalWebFile,
 } from "@/lib/tauri";
 import { LayoutShell } from "@/components/LayoutShell";
 import { PresetDrawer } from "@/components/PresetDrawer";
@@ -184,7 +187,7 @@ export function App() {
 
   // Desktop native Tauri drag-and-drop listener
   useEffect(() => {
-    if (!isTauriRuntime() || !platform.supportsDragDrop) return;
+    if (!isNativeTauri() || !platform.supportsDragDrop) return;
     let unlisten: (() => void) | undefined;
 
     getCurrentWebview()
@@ -220,6 +223,62 @@ export function App() {
       unlisten?.();
     };
   }, [platform.supportsDragDrop, activeModule, loadPath]);
+
+  // Linux local-web mode HTML5 drag-and-drop (streams dropped files to localhost temp dir)
+  useEffect(() => {
+    if (!isLocalWebRuntime() || !platform.supportsDragDrop) return;
+
+    const onDragOver = (e: DragEvent) => {
+      e.preventDefault();
+      setIsDragging(true);
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (e.relatedTarget === null) {
+        setIsDragging(false);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      setIsDragging(false);
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      void (async () => {
+        try {
+          setLoading(true);
+          if (activeModule === "merge") {
+            const uploadedPaths: string[] = [];
+            for (const f of files) {
+              const res = await uploadLocalWebFile(f);
+              uploadedPaths.push(res.path);
+            }
+            setMergeFiles((prev) => {
+              const next = [...prev];
+              for (const p of uploadedPaths) {
+                if (!next.includes(p)) next.push(p);
+              }
+              return next;
+            });
+          } else {
+            const res = await uploadLocalWebFile(files[0]);
+            await loadPath(res.path);
+          }
+        } catch (err) {
+          showToast(`拖入文件失败：${String(err)}`, true);
+        } finally {
+          setLoading(false);
+        }
+      })();
+    };
+
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [platform.supportsDragDrop, activeModule, loadPath, showToast]);
 
   const handlePickFile = useCallback(async () => {
     if (!isTauriRuntime()) {

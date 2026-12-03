@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sheet-core", "src-tauri"]
+members = ["crates/sheet-core", "crates/sheet-linux-web", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
