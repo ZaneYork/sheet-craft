@@ -5,10 +5,10 @@ set -euo pipefail
 # musl SheetCraft binary (`crates/sheet-linux-web`).
 #
 # Usage:
-#   bash scripts/package-linux.sh <binary_path> <version> <arch: x86_64|aarch64|arm64> <out_dir>
+#   bash scripts/package-linux.sh <binary_path> <version> <arch: x86_64|x64|aarch64|arm64> <out_dir>
 
 if [ "$#" -lt 4 ]; then
-  echo "Usage: $0 <binary_path> <version> <arch: x86_64|aarch64|arm64> <out_dir>" >&2
+  echo "Usage: $0 <binary_path> <version> <arch: x86_64|x64|aarch64|arm64> <out_dir>" >&2
   exit 1
 fi
 
@@ -18,10 +18,10 @@ ARCH="$3"
 OUT_DIR="$4"
 
 case "$ARCH" in
-  x86_64|amd64)
+  x86_64|amd64|x64)
     DEB_ARCH="amd64"
     RPM_TARGET="x86_64"
-    OUT_ARCH="x86_64"
+    OUT_ARCH="x64"
     ;;
   aarch64|arm64)
     DEB_ARCH="arm64"
@@ -113,7 +113,7 @@ exit 0
 EOF
   chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
 
-  DEB_OUT="$OUT_DIR/SheetCraft_${VERSION}_${DEB_ARCH}.deb"
+  DEB_OUT="$OUT_DIR/SheetCraft_${VERSION}_linux_${OUT_ARCH}.deb"
   dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
   echo "Built DEB: $DEB_OUT"
 fi

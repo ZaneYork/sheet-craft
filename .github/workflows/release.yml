@@ -20,8 +20,44 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Create or update GitHub Release notes
+        run: |
+          set -euo pipefail
+          cat > release_notes.md <<'EOF'
+          ## SheetCraft 自动构建发布
+
+          支持 Windows / macOS / Linux / Android 四端离线表格处理（拆分、合并、转换、清洗、双表核对、校验汇总）。
+
+          请根据您的设备下载对应安装包：
+          - **Windows (x64)**：`windows_x64-setup.exe` / `windows_x64.msi`
+          - **macOS (Apple Silicon / M 芯片)**：`macos_arm64.dmg`
+          - **macOS (Intel)**：`macos_x64.dmg`
+          - **Linux (x64 / 海光 / 兆芯，零依赖静态版)**：`linux_x64.deb` / `linux_x64.rpm` / `linux_x64.tar.gz`（免 glibc 高版本与 WebKitGTK 依赖，兼容统信 UOS 20/25、银河麒麟 V10/V11 及各主流 Linux）
+          - **Linux (ARM64 / 飞腾 / 鲲鹏，零依赖静态版)**：`linux_arm64.deb` / `linux_arm64.rpm` / `linux_arm64.tar.gz`
+          - **Android (arm64)**：`android_arm64.apk`
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "SheetCraft ${RELEASE_TAG}" \
+              --notes-file release_notes.md
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "${{ github.sha }}" \
+              --title "SheetCraft ${RELEASE_TAG}" \
+              --notes-file release_notes.md
+          fi
+
   publish-desktop:
     name: Build Desktop (${{ matrix.label }})
+    needs: prepare-release
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.android_only }}
     strategy:
       fail-fast: false
@@ -29,18 +65,23 @@ jobs:
         include:
           - label: macOS Apple Silicon (arm64)
             platform: macos-latest
-            args: "--target aarch64-apple-darwin"
+            os_tag: macos
+            arch_tag: arm64
             rust_target: aarch64-apple-darwin
           - label: macOS Intel (x64)
             platform: macos-15-intel
-            args: "--target x86_64-apple-darwin"
+            os_tag: macos
+            arch_tag: x64
             rust_target: x86_64-apple-darwin
           - label: Windows (x64)
             platform: windows-latest
-            args: ""
+            os_tag: windows
+            arch_tag: x64
             rust_target: ""
 
     runs-on: ${{ matrix.platform }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -61,33 +102,59 @@ jobs:
       - name: Run sheet-core tests
         run: cargo test -p sheet-core
 
-      - name: Build and publish Tauri desktop bundles
-        uses: tauri-apps/tauri-action@v0
+      - name: Build Tauri desktop bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            npx tauri build --target "${{ matrix.rust_target }}" --ci
+          else
+            npx tauri build --ci
+          fi
+
+      - name: Stage standardized release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          BUNDLE_ROOT="target"
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            BUNDLE_ROOT="target/${{ matrix.rust_target }}"
+          fi
+          BUNDLE_DIR="${BUNDLE_ROOT}/release/bundle"
+          mkdir -p release-assets
+
+          if [ "${{ matrix.os_tag }}" = "macos" ]; then
+            DMG_PATH=$(find "${BUNDLE_DIR}/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)
+            if [ -z "$DMG_PATH" ]; then
+              echo "No DMG bundle found under ${BUNDLE_DIR}/dmg" >&2
+              exit 1
+            fi
+            cp "$DMG_PATH" "release-assets/SheetCraft_${VERSION}_macos_${{ matrix.arch_tag }}.dmg"
+          elif [ "${{ matrix.os_tag }}" = "windows" ]; then
+            EXE_PATH=$(find "${BUNDLE_DIR}/nsis" -maxdepth 1 -name '*-setup.exe' | head -n 1)
+            MSI_PATH=$(find "${BUNDLE_DIR}/msi" -maxdepth 1 -name '*.msi' | head -n 1)
+            if [ -z "$EXE_PATH" ] || [ -z "$MSI_PATH" ]; then
+              echo "Missing Windows NSIS/MSI bundles under ${BUNDLE_DIR}" >&2
+              exit 1
+            fi
+            cp "$EXE_PATH" "release-assets/SheetCraft_${VERSION}_windows_${{ matrix.arch_tag }}-setup.exe"
+            cp "$MSI_PATH" "release-assets/SheetCraft_${VERSION}_windows_${{ matrix.arch_tag }}.msi"
+          fi
+
+          ls -lh release-assets
+
+      - name: Upload desktop bundles to GitHub Release
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseName: "SheetCraft ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          releaseBody: |
-            ## SheetCraft 自动构建发布
-
-            支持 Windows / macOS / Linux / Android 四端离线表格处理（拆分、合并、转换、清洗、双表核对、校验汇总）。
-
-            请根据您的设备下载对应安装包：
-            - **Windows (x64)**：`.msi` 或 `-setup.exe`
-            - **macOS (Apple Silicon / M 芯片)**：`aarch64.dmg`
-            - **macOS (Intel)**：`x64.dmg`
-            - **Linux (x64 / 海光 / 兆芯，零依赖静态版)**：`amd64.deb` / `linux_x86_64.rpm` / `linux_x86_64.tar.gz`（免 glibc 高版本与 WebKitGTK 依赖，兼容统信 UOS 20/25、银河麒麟 V10/V11 及各主流 Linux）
-            - **Linux (ARM64 / 飞腾 / 鲲鹏，零依赖静态版)**：`arm64.deb` / `linux_arm64.rpm` / `linux_arm64.tar.gz`
-            - **Android (arm64)**：`SheetCraft-android-arm64.apk`
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$RELEASE_TAG" release-assets/* --clobber
 
   publish-linux:
     name: Build Linux Static (${{ matrix.label }})
-    needs: publish-desktop
-    if: ${{ always() && (needs.publish-desktop.result == 'success' || needs.publish-desktop.result == 'skipped') && (github.event_name != 'workflow_dispatch' || !inputs.android_only) }}
+    needs: prepare-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.android_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -95,7 +162,7 @@ jobs:
           - label: Linux x64 (musl)
             platform: ubuntu-22.04
             rust_target: x86_64-unknown-linux-musl
-            arch: x86_64
+            arch: x64
           - label: Linux arm64 (musl)
             platform: ubuntu-22.04-arm
             rust_target: aarch64-unknown-linux-musl
@@ -151,8 +218,7 @@ jobs:
 
   publish-android:
     name: Build Android APK (arm64)
-    needs: publish-desktop
-    if: ${{ always() && (needs.publish-desktop.result == 'success' || needs.publish-desktop.result == 'skipped') }}
+    needs: prepare-release
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: "27.2.12479018"
@@ -219,6 +285,7 @@ jobs:
           set -euo pipefail
           APKSIGNER="${ANDROID_HOME}/build-tools/34.0.0/apksigner"
           ZIPALIGN="${ANDROID_HOME}/build-tools/34.0.0/zipalign"
+          VERSION="${RELEASE_TAG#v}"
           RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           if [ -z "$RAW_APK" ]; then
             echo "No APK produced!" >&2
@@ -233,7 +300,7 @@ jobs:
               --ks-key-alias "$KEY_ALIAS" \
               --ks-pass "pass:${STORE_PASS}" \
               --key-pass "pass:${KEY_PASS}" \
-              --out "SheetCraft-${RELEASE_TAG}-android-arm64.apk" \
+              --out "SheetCraft_${VERSION}_android_arm64.apk" \
               aligned.apk
           else
             keytool -genkeypair -v -keystore debug.keystore -storepass android \
@@ -244,7 +311,7 @@ jobs:
               --ks-key-alias androiddebugkey \
               --ks-pass pass:android \
               --key-pass pass:android \
-              --out "SheetCraft-${RELEASE_TAG}-android-arm64.apk" \
+              --out "SheetCraft_${VERSION}_android_arm64.apk" \
               aligned.apk
           fi
 
@@ -252,4 +319,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$RELEASE_TAG" "SheetCraft-${RELEASE_TAG}-android-arm64.apk" --clobber
+          VERSION="${RELEASE_TAG#v}"
+          gh release upload "$RELEASE_TAG" "SheetCraft_${VERSION}_android_arm64.apk" --clobber
