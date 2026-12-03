@@ -1,5 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
-import { isTauriRuntime } from "@/lib/tauri";
+import { getLocalWebConfig, isNativeTauri } from "@/lib/tauri";
 
 export const GITHUB_REPO = "ZaneYork/sheet-craft";
 export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -25,7 +25,11 @@ export interface UpdateCheckResult {
 }
 
 export async function getCurrentAppVersion(): Promise<string> {
-  if (!isTauriRuntime()) {
+  const localWeb = getLocalWebConfig();
+  if (localWeb?.version) {
+    return localWeb.version;
+  }
+  if (!isNativeTauri()) {
     return "0.1.4";
   }
   try {
@@ -120,7 +124,7 @@ export function pickRecommendedAsset(
     );
   }
   if (os === "linux") {
-    const exts = [".appimage", ".deb", ".rpm"];
+    const exts = [".deb", ".rpm", ".tar.gz", ".appimage"];
     if (isArm64) {
       return (
         pickByExtensions(

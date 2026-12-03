@@ -1,0 +1,16 @@
+[package]
+name = "sheet-linux-web"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sheet-craft"
+path = "src/main.rs"
+
+[dependencies]
+sheet-core = { path = "../sheet-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = "0.4"

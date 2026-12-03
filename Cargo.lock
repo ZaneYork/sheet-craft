@@ -3524,6 +3524,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sheet-linux-web"
+version = "0.1.4"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sheet-core",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

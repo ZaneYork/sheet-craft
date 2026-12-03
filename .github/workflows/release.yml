@@ -39,24 +39,10 @@ jobs:
             platform: windows-latest
             args: ""
             rust_target: ""
-          - label: Linux (x64)
-            platform: ubuntu-22.04
-            args: ""
-            rust_target: ""
-          - label: Linux (aarch64)
-            platform: ubuntu-22.04-arm
-            args: ""
-            rust_target: ""
 
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux system dependencies
-        if: startsWith(matrix.platform, 'ubuntu-')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils file
 
       - uses: actions/setup-node@v4
         with:
@@ -79,7 +65,6 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPIMAGE_EXTRACT_AND_RUN: 1
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseName: "SheetCraft ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
@@ -92,12 +77,77 @@ jobs:
             - **Windows (x64)**：`.msi` 或 `-setup.exe`
             - **macOS (Apple Silicon / M 芯片)**：`aarch64.dmg`
             - **macOS (Intel)**：`x64.dmg`
-            - **Linux (x64)**：`amd64.AppImage` / `amd64.deb` / `x86_64.rpm`
-            - **Linux (ARM64 / aarch64)**：`aarch64.AppImage` / `arm64.deb` / `aarch64.rpm`
+            - **Linux (x64 / 海光 / 兆芯，零依赖静态版)**：`amd64.deb` / `x86_64.rpm` / `linux_x86_64.tar.gz`（免 glibc 高版本与 WebKitGTK 依赖，兼容统信 UOS 20/25、银河麒麟 V10/V11 及各主流 Linux）
+            - **Linux (ARM64 / 飞腾 / 鲲鹏，零依赖静态版)**：`arm64.deb` / `aarch64.rpm` / `linux_aarch64.tar.gz`
             - **Android (arm64)**：`SheetCraft-android-arm64.apk`
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-linux:
+    name: Build Linux Static (${{ matrix.label }})
+    needs: publish-desktop
+    if: ${{ always() && (needs.publish-desktop.result == 'success' || needs.publish-desktop.result == 'skipped') && (github.event_name != 'workflow_dispatch' || !inputs.android_only) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64 (musl)
+            platform: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - label: Linux aarch64 (musl)
+            platform: ubuntu-22.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            arch: aarch64
+    runs-on: ${{ matrix.platform }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools rpm file
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Build frontend assets
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run tests & build static musl binary
+        run: |
+          cargo test -p sheet-core
+          cargo test -p sheet-linux-web
+          cargo build --release -p sheet-linux-web --target ${{ matrix.rust_target }}
+          file target/${{ matrix.rust_target }}/release/sheet-craft
+
+      - name: Package zero-dependency Linux bundles (.deb / .rpm / .tar.gz)
+        run: |
+          bash scripts/package-linux.sh \
+            "target/${{ matrix.rust_target }}/release/sheet-craft" \
+            "$RELEASE_TAG" \
+            "${{ matrix.arch }}" \
+            "linux-dist"
+          ls -lh linux-dist
+
+      - name: Upload Linux packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$RELEASE_TAG" linux-dist/* --clobber
 
   publish-android:
     name: Build Android APK (arm64)
