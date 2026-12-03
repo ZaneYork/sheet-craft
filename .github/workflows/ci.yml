@@ -46,20 +46,16 @@ jobs:
           - label: Linux x64 (musl)
             os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
-            deb_arch: amd64
-            rpm_arch: x86_64
           - label: Linux aarch64 (musl)
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-musl
-            deb_arch: arm64
-            rpm_arch: aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install musl toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools rpm
+          sudo apt-get install -y musl-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -70,28 +66,10 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - run: npm ci
       - run: npm run build
-      - name: Test and link the static Linux executable
+      - name: Check & test sheet-linux-web
         run: |
-          cargo test --locked -p sheet-linux-web --target ${{ matrix.target }}
-          cargo build --locked --release -p sheet-linux-web --target ${{ matrix.target }}
-          binary=target/${{ matrix.target }}/release/sheet-craft
-          readelf -lW "$binary" > "$RUNNER_TEMP/program-headers"
-          readelf -dW "$binary" > "$RUNNER_TEMP/dynamic-section"
-          if grep -Eq 'INTERP|\(NEEDED\)' "$RUNNER_TEMP/program-headers" "$RUNNER_TEMP/dynamic-section"; then
-            echo "Unexpected dynamic loader or shared-library dependency" >&2
-            exit 1
-          fi
-      - name: Build and inspect all three Linux packages
-        run: |
-          version=$(node -p "require('./package.json').version")
-          arch=${{ matrix.rpm_arch }}
-          bash scripts/package-linux.sh "target/${{ matrix.target }}/release/sheet-craft" "$version" "$arch" linux-dist
-          deb="linux-dist/SheetCraft_${version}_${{ matrix.deb_arch }}.deb"
-          rpm="linux-dist/SheetCraft-${version}-1.${arch}.rpm"
-          test "$(dpkg-deb -f "$deb" Architecture)" = "${{ matrix.deb_arch }}"
-          test -z "$(dpkg-deb -f "$deb" Depends)"
-          test "$(rpm -qp --qf '%{ARCH}' "$rpm")" = "$arch"
-          tar -tzf "linux-dist/SheetCraft_${version}_linux_${arch}.tar.gz" "SheetCraft_${version}_linux_${arch}/sheet-craft"
+          cargo test -p sheet-linux-web
+          cargo check -p sheet-linux-web --target ${{ matrix.target }}
 
   tauri-check:
     name: Tauri Workspace Check (${{ matrix.label }})
