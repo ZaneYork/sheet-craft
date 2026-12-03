@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,9 +49,9 @@ jobs:
           - label: Linux aarch64
             os: ubuntu-22.04-arm
             target: ""
-          - label: macOS Intel
-            os: macos-latest
-            target: x86_64-apple-darwin
+          - label: macOS (x64 & arm64)
+            os: macos-15-intel
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -72,8 +72,7 @@ jobs:
       - run: npm run build
       - name: Cargo workspace check
         run: |
+          cargo check --workspace
           if [ -n "${{ matrix.target }}" ]; then
             cargo check --workspace --target "${{ matrix.target }}"
-          else
-            cargo check --workspace
           fi
