@@ -49,41 +49,103 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function pickRecommendedAsset(
+function matchesArchTag(name: string, tags: string[]): boolean {
+  const lower = name.toLowerCase();
+  return tags.some((tag) => lower.includes(tag));
+}
+
+function pickByExtensions(
   assets: ReleaseAsset[],
-  os: string
+  exts: string[]
 ): ReleaseAsset | null {
-  const lower = (s: string) => s.toLowerCase();
-  if (os === "android") {
-    return assets.find((a) => lower(a.name).endsWith(".apk")) ?? null;
-  }
-  if (os === "windows") {
-    return (
-      assets.find((a) => lower(a.name).endsWith("-setup.exe")) ??
-      assets.find((a) => lower(a.name).endsWith(".msi")) ??
-      assets.find((a) => lower(a.name).endsWith(".exe")) ??
-      null
-    );
-  }
-  if (os === "macos") {
-    return (
-      assets.find((a) => lower(a.name).includes("aarch64") && lower(a.name).endsWith(".dmg")) ??
-      assets.find((a) => lower(a.name).endsWith(".dmg")) ??
-      null
-    );
-  }
-  if (os === "linux") {
-    return (
-      assets.find((a) => lower(a.name).endsWith(".appimage")) ??
-      assets.find((a) => lower(a.name).endsWith(".deb")) ??
-      assets.find((a) => lower(a.name).endsWith(".rpm")) ??
-      null
-    );
+  for (const ext of exts) {
+    const found = assets.find((a) => a.name.toLowerCase().endsWith(ext));
+    if (found) return found;
   }
   return null;
 }
 
-export async function checkForUpdates(os: string): Promise<UpdateCheckResult> {
+export function pickRecommendedAsset(
+  assets: ReleaseAsset[],
+  os: string,
+  arch = ""
+): ReleaseAsset | null {
+  const lower = (s: string) => s.toLowerCase();
+  const normalizedArch = lower(arch);
+  const isArm64 = normalizedArch === "aarch64" || normalizedArch === "arm64";
+  const isX64 =
+    normalizedArch === "x86_64" ||
+    normalizedArch === "x64" ||
+    normalizedArch === "amd64";
+
+  if (os === "android") {
+    return assets.find((a) => lower(a.name).endsWith(".apk")) ?? null;
+  }
+  if (os === "windows") {
+    const exts = ["-setup.exe", ".msi", ".exe"];
+    if (isArm64) {
+      return (
+        pickByExtensions(
+          assets.filter((a) => matchesArchTag(a.name, ["arm64", "aarch64"])),
+          exts
+        ) ?? pickByExtensions(assets, exts)
+      );
+    }
+    if (isX64) {
+      return (
+        pickByExtensions(
+          assets.filter((a) => matchesArchTag(a.name, ["x64", "x86_64", "amd64"])),
+          exts
+        ) ?? pickByExtensions(assets, exts)
+      );
+    }
+    return pickByExtensions(assets, exts);
+  }
+  if (os === "macos") {
+    const dmgs = assets.filter((a) => lower(a.name).endsWith(".dmg"));
+    if (isX64) {
+      return (
+        dmgs.find((a) => matchesArchTag(a.name, ["x64", "x86_64"])) ??
+        dmgs.find((a) => lower(a.name).includes("universal")) ??
+        dmgs.find((a) => !matchesArchTag(a.name, ["aarch64", "arm64"])) ??
+        dmgs[0] ??
+        null
+      );
+    }
+    return (
+      dmgs.find((a) => matchesArchTag(a.name, ["aarch64", "arm64"])) ??
+      dmgs.find((a) => lower(a.name).includes("universal")) ??
+      dmgs[0] ??
+      null
+    );
+  }
+  if (os === "linux") {
+    const exts = [".appimage", ".deb", ".rpm"];
+    if (isArm64) {
+      return (
+        pickByExtensions(
+          assets.filter((a) => matchesArchTag(a.name, ["aarch64", "arm64"])),
+          exts
+        ) ?? pickByExtensions(assets, exts)
+      );
+    }
+    if (isX64) {
+      return (
+        pickByExtensions(
+          assets.filter((a) => matchesArchTag(a.name, ["amd64", "x86_64", "x64"])),
+          exts
+        ) ?? pickByExtensions(assets, exts)
+      );
+    }
+    return pickByExtensions(assets, exts);
+  }
+  return null;
+}
+
+export async function checkForUpdates(
+  os: string,
+  arch = ""
+): Promise<UpdateCheckResult> {
   const currentVersion = await getCurrentAppVersion();
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 10_000);
@@ -139,7 +201,7 @@ export async function checkForUpdates(os: string): Promise<UpdateCheckResult> {
       publishedAt: data.published_at ?? null,
       hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
       assets,
-      recommendedAsset: pickRecommendedAsset(assets, os),
+      recommendedAsset: pickRecommendedAsset(assets, os, arch),
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {

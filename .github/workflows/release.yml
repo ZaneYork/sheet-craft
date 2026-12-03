@@ -43,16 +43,20 @@ jobs:
             platform: ubuntu-22.04
             args: ""
             rust_target: ""
+          - label: Linux (aarch64)
+            platform: ubuntu-22.04-arm
+            args: ""
+            rust_target: ""
 
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: startsWith(matrix.platform, 'ubuntu-')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils file
 
       - uses: actions/setup-node@v4
         with:
@@ -75,6 +79,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: 1
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseName: "SheetCraft ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
@@ -84,11 +89,12 @@ jobs:
             支持 Windows / macOS / Linux / Android 四端离线表格处理（拆分、合并、转换、清洗、双表核对、校验汇总）。
 
             请根据您的设备下载对应安装包：
-            - **Windows**：`.msi` 或 `-setup.exe`
+            - **Windows (x64)**：`.msi` 或 `-setup.exe`
             - **macOS (Apple Silicon / M 芯片)**：`aarch64.dmg`
             - **macOS (Intel)**：`x64.dmg`
-            - **Linux**：`.AppImage` / `.deb` / `.rpm`
-            - **Android**：`SheetCraft-android-arm64.apk`
+            - **Linux (x64)**：`amd64.AppImage` / `amd64.deb` / `x86_64.rpm`
+            - **Linux (ARM64 / aarch64)**：`aarch64.AppImage` / `arm64.deb` / `aarch64.rpm`
+            - **Android (arm64)**：`SheetCraft-android-arm64.apk`
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

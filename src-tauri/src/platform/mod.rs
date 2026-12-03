@@ -10,6 +10,7 @@ use tauri::AppHandle;
 #[serde(rename_all = "camelCase")]
 pub struct PlatformInfo {
     pub os: String,
+    pub arch: String,
     pub is_mobile: bool,
     pub supports_drag_drop: bool,
     pub default_zip_multi_file: bool,
@@ -17,9 +18,11 @@ pub struct PlatformInfo {
 
 pub fn current_platform_info() -> PlatformInfo {
     let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
     let is_mobile = matches!(os.as_str(), "android" | "ios");
     PlatformInfo {
         os,
+        arch,
         is_mobile,
         supports_drag_drop: !is_mobile,
         default_zip_multi_file: is_mobile,

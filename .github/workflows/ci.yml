@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -38,11 +38,25 @@ jobs:
         run: cargo test -p sheet-core
 
   tauri-check:
-    name: Tauri Workspace Check (Linux)
-    runs-on: ubuntu-22.04
+    name: Tauri Workspace Check (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-22.04
+            target: ""
+          - label: Linux aarch64
+            os: ubuntu-22.04-arm
+            target: ""
+          - label: macOS Intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux system dependencies
+        if: startsWith(matrix.os, 'ubuntu-')
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -51,7 +65,15 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: swatinem/rust-cache@v2
       - run: npm ci
       - run: npm run build
-      - run: cargo check --workspace
+      - name: Cargo workspace check
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo check --workspace --target "${{ matrix.target }}"
+          else
+            cargo check --workspace
+          fi

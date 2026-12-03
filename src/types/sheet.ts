@@ -68,6 +68,7 @@ export interface TablePreview {
 
 export interface PlatformInfo {
   os: string;
+  arch?: string;
   isMobile: boolean;
   supportsDragDrop: boolean;
   defaultZipMultiFile: boolean;

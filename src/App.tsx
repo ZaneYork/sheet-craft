@@ -113,11 +113,11 @@ export function App() {
   }, [theme]);
 
   const runUpdateCheck = useCallback(
-    async (osName: string, silent = false) => {
+    async (osName: string, archName = "", silent = false) => {
       setUpdateChecking(true);
       setUpdateError(null);
       try {
-        const res = await checkForUpdates(osName);
+        const res = await checkForUpdates(osName, archName);
         setUpdateInfo(res);
         setAppVersion(res.currentVersion);
         if (!silent && !res.hasUpdate) {
@@ -145,7 +145,7 @@ export function App() {
         setPlatform(info);
         // Gentle non-blocking background update check 2.5s after launch
         silentTimer = window.setTimeout(() => {
-          void runUpdateCheck(info.os, true);
+          void runUpdateCheck(info.os, info.arch ?? "", true);
         }, 2500);
       })
       .catch(() => {});
@@ -460,7 +460,7 @@ export function App() {
   const handleOpenUpdates = () => {
     setUpdateModalOpen(true);
     if (!updateInfo && !updateChecking) {
-      void runUpdateCheck(platform.os, false);
+      void runUpdateCheck(platform.os, platform.arch ?? "", false);
     }
   };
 
@@ -579,7 +579,7 @@ export function App() {
         info={updateInfo}
         error={updateError}
         onClose={() => setUpdateModalOpen(false)}
-        onRecheck={() => void runUpdateCheck(platform.os, false)}
+        onRecheck={() => void runUpdateCheck(platform.os, platform.arch ?? "", false)}
         onNotify={showToast}
       />
 

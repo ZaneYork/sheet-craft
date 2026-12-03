@@ -35,11 +35,16 @@ npm run tauri dev
 # 运行纯 Rust 核心单元测试
 cargo test --workspace
 
-# 桌面端 Release 打包
+# 桌面端 Release 打包（当前主机架构）
 npm run tauri build
+
+# macOS 交叉/指定架构打包（需先 rustup target add x86_64-apple-darwin aarch64-apple-darwin）
+npm run tauri:build:mac-arm64
+npm run tauri:build:mac-intel
+npm run tauri:build:mac-universal
 ```
 
-> Linux 构建需安装系统 WebKitGTK 依赖（如 Ubuntu：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`）。
+> Linux 构建（含 `x86_64` 与 `aarch64`）需安装系统 WebKitGTK 依赖（如 Ubuntu：`libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils`）；在 ARM64 Linux 主机（或 GitHub Actions `ubuntu-22.04-arm`）上执行 `npm run tauri build` 即可生成 `aarch64.AppImage` / `arm64.deb` / `aarch64.rpm`。
 
 ### Android 端打包
 

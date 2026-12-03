@@ -8,7 +8,10 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "tauri:build:mac-arm64": "tauri build --target aarch64-apple-darwin",
+    "tauri:build:mac-intel": "tauri build --target x86_64-apple-darwin",
+    "tauri:build:mac-universal": "tauri build --target universal-apple-darwin"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.0",

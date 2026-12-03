@@ -40,6 +40,7 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
       typeof navigator !== "undefined" && /Android|iPhone|iPad/i.test(navigator.userAgent);
     return {
       os: mobile ? "android" : "web-preview",
+      arch: mobile ? "aarch64" : "x86_64",
       isMobile: mobile,
       supportsDragDrop: !mobile,
       defaultZipMultiFile: mobile,
