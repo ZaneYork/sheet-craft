@@ -3,7 +3,7 @@ members = ["crates/sheet-core", "crates/sheet-linux-web", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 authors = ["ZaneYork"]
 license = "GPL-3.0"

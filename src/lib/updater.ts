@@ -30,12 +30,12 @@ export async function getCurrentAppVersion(): Promise<string> {
     return localWeb.version;
   }
   if (!isNativeTauri()) {
-    return "0.1.6";
+    return "0.1.7";
   }
   try {
     return await getVersion();
   } catch {
-    return "0.1.6";
+    return "0.1.7";
   }
 }
 
