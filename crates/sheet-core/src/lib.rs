@@ -13,8 +13,9 @@ pub use ops::clean::{
 pub use ops::convert::{ConvertConfig, execute_convert};
 pub use ops::date_parse::DateGranularity;
 pub use ops::merge::{
-    HeaderAlignment, MergeConfig, MergeHeaderReport, MergeInputItem, MergeOutputMode,
-    MergeSourceHeaderReport, execute_merge, inspect_merge_sources,
+    HeaderAlignment, MergeConfig, MergeHeaderReport, MergeInspection, MergeInputItem,
+    MergeOutputMode, MergePreviewResult, MergePreviewSheet, MergeSourceHeaderReport,
+    execute_merge, inspect_and_preview_merge, inspect_merge_sources, preview_merge,
 };
 pub use ops::reconcile::{
     AmountCompareRule, ReconcileConfig, ReconcilePreFilter, ReconcilePreviewTable,

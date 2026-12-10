@@ -11,7 +11,7 @@ use sheet_core::{
     CleanConfig, CleanStep, ConvertConfig, InputOptions, MergeConfig, MergeInputItem, PresetItem,
     ReconcileConfig, SplitConfig, SummarizeConfig, ValidateConfig, ValidationRule, dry_run_split,
     execute_clean, execute_convert, execute_merge, execute_reconcile, execute_split,
-    execute_summarize, execute_validate, inspect_merge_sources, preview_clean, preview_reconcile,
+    execute_summarize, execute_validate, inspect_and_preview_merge, preview_clean, preview_reconcile,
     preview_source, preview_summarize, preview_validate,
 };
 
@@ -342,7 +342,8 @@ pub fn dispatch(command: &str, body: Value, state: &Arc<AppState>) -> Result<Val
             #[serde(rename_all = "camelCase")]
             struct Args {
                 sources: Vec<MergeSourceDto>,
-                all_sheets: bool,
+                config: MergeConfig,
+                preview_limit: Option<usize>,
             }
             let args: Args = parse_args(body)?;
             let mut items = Vec::with_capacity(args.sources.len());
@@ -355,8 +356,10 @@ pub fn dispatch(command: &str, body: Value, state: &Arc<AppState>) -> Result<Val
                     selected_sheets: src.selected_sheets,
                 });
             }
-            let report = inspect_merge_sources(items, args.all_sheets).map_err(|e| e.to_string())?;
-            to_json(report)
+            let inspection =
+                inspect_and_preview_merge(items, &args.config, args.preview_limit.unwrap_or(50))
+                    .map_err(|e| e.to_string())?;
+            to_json(inspection)
         }
         "execute_merge_cmd" => {
             #[derive(Deserialize)]

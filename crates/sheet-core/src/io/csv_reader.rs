@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{CoreError, CoreResult};
 use crate::io::encoding::{decode_bytes, detect_encoding};
+use crate::io::header;
 use crate::io::text_guard::build_column_meta;
 use crate::model::{FileFormat, FileInspection, InputOptions, TableData, TablePreview};
 
@@ -33,6 +34,34 @@ fn parse_single_line(line: &str, delimiter: char) -> Vec<String> {
     } else {
         line.split(delimiter).map(|s| s.to_string()).collect()
     }
+}
+
+/// 解析表头区块（与 Excel 共用同一套自动识别规则），返回表头起始行与层数。
+/// 先用“最像表格的那一行”猜分隔符预解析，仅用于推断表头区块，最终列名仍用真实分隔符重建。
+fn plan_csv_header(lines: &[String], options: &InputOptions) -> header::HeaderLayout {
+    let pre_delim = options.delimiter.unwrap_or_else(|| {
+        lines
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| sniff_delimiter(line))
+            .max_by_key(|(_, cols)| *cols)
+            .map(|(delim, _)| delim)
+            .unwrap_or(',')
+    });
+
+    let parsed: Vec<Vec<String>> = lines
+        .iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                Vec::new()
+            } else {
+                parse_single_line(line, pre_delim)
+            }
+        })
+        .collect();
+    let width = parsed.iter().map(|row| row.len()).max().unwrap_or(0);
+
+    header::resolve_header_layout(&parsed, width, options, true)
 }
 
 /// Count non-empty lines quickly via raw byte scanning (supports UTF-8/GB18030/ASCII).
@@ -84,7 +113,8 @@ pub fn preview_csv<R: Read + Seek>(
     reader.seek(SeekFrom::Start(0))?;
     let mut buf_reader = BufReader::new(reader);
     let preview_limit = options.preview_limit.max(1);
-    let lines_needed = options.header_row_index + usize::from(options.has_header) + preview_limit + 2;
+    let lines_needed =
+        options.header_row_index + header::MAX_HEADER_ROWS + preview_limit + 4;
 
     let mut raw_lines: Vec<String> = Vec::with_capacity(lines_needed.min(512));
     let mut line_buf = Vec::new();
@@ -100,11 +130,22 @@ pub fn preview_csv<R: Read + Seek>(
     }
 
     // 4. Sniff header & body delimiters (with legacy mixed-delimiter tolerance)
-    let header_line = raw_lines.get(options.header_row_index).map(String::as_str).unwrap_or("");
-    let first_data_idx = if options.has_header {
-        options.header_row_index + 1
+    //    先推断表头区块（支持多级表头自动识别），再用叶子表头行判断分隔符
+    let layout = plan_csv_header(&raw_lines, options);
+    let header_start = layout.start;
+    let header_count = if options.has_header {
+        layout.count.max(1)
     } else {
-        options.header_row_index
+        0
+    };
+    let header_line = raw_lines
+        .get(header_start + header_count.saturating_sub(1))
+        .map(String::as_str)
+        .unwrap_or("");
+    let first_data_idx = if options.has_header {
+        header_start + header_count
+    } else {
+        header_start
     };
     let first_data_line = raw_lines.get(first_data_idx).map(String::as_str);
 
@@ -144,20 +185,12 @@ pub fn preview_csv<R: Read + Seek>(
     let mut max_cols = 0usize;
 
     let mut headers: Vec<String> = if options.has_header && !header_line.is_empty() {
-        let parsed = parse_single_line(header_line, header_delim)
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let t = s.trim();
-                if t.is_empty() {
-                    format!("列_{}", i + 1)
-                } else {
-                    t.to_string()
-                }
-            })
-            .collect::<Vec<_>>();
-        max_cols = max_cols.max(parsed.len());
-        parsed
+        let parsed_headers: Vec<Vec<String>> = (0..header_count)
+            .filter_map(|offset| raw_lines.get(header_start + offset))
+            .map(|line| parse_single_line(line, header_delim))
+            .collect();
+        max_cols = max_cols.max(parsed_headers.iter().map(|r| r.len()).max().unwrap_or(0));
+        header::build_headers(&parsed_headers, max_cols)
     } else {
         Vec::new()
     };
@@ -206,7 +239,8 @@ pub fn preview_csv<R: Read + Seek>(
         total_rows: total_data_rows,
         total_cols: headers.len(),
         has_header: options.has_header,
-        header_row_index: options.header_row_index,
+        header_row_index: header_start,
+        header_row_count: if options.has_header { header_count } else { 0 },
     };
 
     Ok(TablePreview {
@@ -254,7 +288,7 @@ where
     reader.seek(SeekFrom::Start(0))?;
     let mut peek_reader = BufReader::new(&mut reader);
     let mut peek_lines = Vec::new();
-    let peek_needed = options.header_row_index + usize::from(options.has_header) + 2;
+    let peek_needed = options.header_row_index + header::MAX_HEADER_ROWS + 4;
     let mut line_buf = Vec::new();
     while peek_lines.len() < peek_needed {
         line_buf.clear();
@@ -266,14 +300,22 @@ where
         peek_lines.push(decoded.trim_end_matches(&['\r', '\n'][..]).to_string());
     }
 
+    // 先推断表头区块（支持多级表头自动识别），再用叶子表头行（最后一行）判断分隔符
+    let layout = plan_csv_header(&peek_lines, options);
+    let header_start = layout.start;
+    let header_count = if options.has_header {
+        layout.count.max(1)
+    } else {
+        0
+    };
     let header_line = peek_lines
-        .get(options.header_row_index)
+        .get(header_start + header_count.saturating_sub(1))
         .map(String::as_str)
         .unwrap_or("");
     let first_data_idx = if options.has_header {
-        options.header_row_index + 1
+        header_start + header_count
     } else {
-        options.header_row_index
+        header_start
     };
     let first_data_line = peek_lines.get(first_data_idx).map(String::as_str);
 
@@ -308,18 +350,12 @@ where
     };
 
     let headers: Vec<String> = if options.has_header && !header_line.is_empty() {
-        parse_single_line(header_line, header_delim)
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let t = s.trim();
-                if t.is_empty() {
-                    format!("列_{}", i + 1)
-                } else {
-                    t.to_string()
-                }
-            })
-            .collect()
+        let parsed_headers: Vec<Vec<String>> = (0..header_count)
+            .filter_map(|offset| peek_lines.get(header_start + offset))
+            .map(|line| parse_single_line(line, header_delim))
+            .collect();
+        let width = parsed_headers.iter().map(|r| r.len()).max().unwrap_or(0);
+        header::build_headers(&parsed_headers, width)
     } else {
         let col_count = first_data_line
             .map(|l| parse_single_line(l, body_delim).len())

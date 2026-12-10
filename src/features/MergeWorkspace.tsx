@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -12,11 +12,13 @@ import {
   Trash2,
 } from "lucide-react";
 import type {
+  ColumnMeta,
   HeaderAlignment,
   InputOptions,
   MergeConfig,
   MergeHeaderReport,
   MergeOutputMode,
+  MergePreviewResult,
   OutputFormat,
   PlatformInfo,
   ProgressUpdate,
@@ -34,6 +36,7 @@ import {
 } from "@/lib/tauri";
 import { FileDropZone } from "@/components/FileDropZone";
 import { ExecutionFooter } from "@/components/ExecutionFooter";
+import { DataPreviewTable } from "@/components/DataPreviewTable";
 
 /** 最多允许跳过 200 行，避免误输入导致整表被吞掉 */
 const MAX_SKIP_ROWS = 200;
@@ -72,6 +75,10 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
   const [skipEmptyRows, setSkipEmptyRows] = useState<boolean>(true);
   const [skipRows, setSkipRows] = useState<number>(0);
   const [fileSkipRows, setFileSkipRows] = useState<Record<string, number>>({});
+  const [headerRows, setHeaderRows] = useState<number>(0);
+  const [preview, setPreview] = useState<MergePreviewResult | null>(null);
+  const [previewSheetIndex, setPreviewSheetIndex] = useState<number>(0);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [outputName, setOutputName] = useState<string>("合并结果");
   const [outputDir, setOutputDir] = useState<string | null>(null);
 
@@ -101,6 +108,12 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
       setSkipRows(clampSkip(appliedPreset.skipRows));
       setFileSkipRows({});
     }
+    if (
+      typeof appliedPreset.headerRows === "number" &&
+      [0, 1, 2, 3].includes(appliedPreset.headerRows)
+    ) {
+      setHeaderRows(appliedPreset.headerRows);
+    }
   }, [appliedPreset]);
 
   useEffect(() => {
@@ -115,16 +128,19 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     return () => unlisten?.();
   }, []);
 
-  // Automatically run Header Health Check whenever file list, sheet scope or skip-rows changes
+  // Automatically run Header Health Check + live preview whenever inputs or layout settings change
   useEffect(() => {
     if (files.length === 0) {
       setReport(null);
+      setPreview(null);
+      setPreviewError(null);
       setResult(null);
       setInspecting(false);
       return;
     }
     if (!isTauriRuntime()) {
       setReport(null);
+      setPreview(null);
       setInspecting(false);
       return;
     }
@@ -132,15 +148,22 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     setInspecting(true);
     // Debounce so that typing a skip count doesn't trigger repeated full reads
     const timer = window.setTimeout(() => {
-      inspectMerge(buildSources(), allSheets)
-        .then((rep) => {
-          if (!cancelled) setReport(rep);
+      inspectMerge({
+        sources: buildSources(),
+        config: buildConfig(),
+        previewLimit: 50,
+      })
+        .then((inspection) => {
+          if (cancelled) return;
+          setReport(inspection.report);
+          setPreview(inspection.preview);
+          setPreviewError(null);
         })
         .catch((err) => {
-          if (!cancelled) {
-            setReport(null);
-            onNotify(`表头体检失败：${String(err)}`, true);
-          }
+          if (cancelled) return;
+          setReport(null);
+          setPreview(null);
+          setPreviewError(String(err));
         })
         .finally(() => {
           if (!cancelled) setInspecting(false);
@@ -151,7 +174,19 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [files, allSheets, skipRows, fileSkipRows, onNotify]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    files,
+    allSheets,
+    skipRows,
+    fileSkipRows,
+    headerRows,
+    alignment,
+    outputMode,
+    skipEmptyRows,
+    addSourceFileCol,
+    addSourceSheetCol,
+  ]);
 
   const handleAddFiles = async () => {
     if (!isTauriRuntime()) {
@@ -216,6 +251,7 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     sheetName: null,
     hasHeader: true,
     headerRowIndex: skipFor(path),
+    headerRowCount: headerRows,
     encoding: null,
     delimiter: null,
     previewLimit: 150,
@@ -250,8 +286,29 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     },
   });
 
-  const handleExecute = async () => {
-    if (files.length === 0) return;
+  const previewSheet =
+    preview?.mode === "multi_sheet" && preview.sheets.length > 0
+      ? preview.sheets[Math.min(previewSheetIndex, preview.sheets.length - 1)]
+      : null;
+  const previewHeaders = previewSheet ? previewSheet.headers : preview?.headers ?? [];
+  const previewRows = previewSheet ? previewSheet.rows : preview?.rows ?? [];
+  const previewTotalRows = previewSheet ? previewSheet.totalRows : preview?.totalRows ?? 0;
+
+  const previewColumns: ColumnMeta[] = useMemo(
+    () =>
+      previewHeaders.map((name, index) => ({
+        index,
+        name,
+        inferredType: "text" as const,
+        nonEmptyCount: previewRows.filter(
+          (row) => (row[index] ?? "").trim().length > 0
+        ).length,
+        sampleValues: [],
+      })),
+    [previewHeaders, previewRows]
+  );
+
+  const handleExecute = async () => {    if (files.length === 0) return;
     if (!isTauriRuntime()) {
       onNotify("请在 Tauri 应用中执行实际合并", true);
       return;
@@ -469,6 +526,14 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
 
             {report && (
               <>
+                {report.unionHeaders.length === 0 && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[12px] text-rose-700 dark:text-rose-300 space-y-1">
+                    <div className="font-medium">没有识别到任何列</div>
+                    <div className="leading-snug">
+                      常见原因：工作表为空、表头行落在数据之外，或前几行是标题/说明行。可在右侧调整「跳过开头行数」与「表头行数」后自动重新体检。
+                    </div>
+                  </div>
+                )}
                 {report.allIdentical ? (
                   <p className="text-[12.5px] text-emerald-700 dark:text-emerald-400">
                     所有来源表头完全一致（共 {report.unionHeaders.length} 列），可直接安全合并。
@@ -528,6 +593,60 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
                 </div>
               </>
             )}
+          </section>
+
+          {/* Live merge preview */}
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileSpreadsheet className="w-4 h-4 text-indigo-500 shrink-0" />
+                <span className="text-[13px] font-semibold shrink-0">合并结果预览</span>
+                {preview && previewHeaders.length > 0 && (
+                  <span className="text-[11.5px] text-[var(--text-muted)] tabular-nums truncate">
+                    共 {previewTotalRows.toLocaleString()} 行 · {previewHeaders.length} 列
+                    {previewTotalRows > previewRows.length
+                      ? ` · 仅显示前 ${previewRows.length} 行`
+                      : ""}
+                  </span>
+                )}
+                {inspecting && (
+                  <RefreshCw className="w-3.5 h-3.5 text-indigo-500 animate-spin shrink-0" />
+                )}
+              </div>
+              {preview?.mode === "multi_sheet" && preview.sheets.length > 1 && (
+                <select
+                  value={Math.min(previewSheetIndex, preview.sheets.length - 1)}
+                  onChange={(e) => setPreviewSheetIndex(Number(e.target.value) || 0)}
+                  className="h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11.5px] max-w-[220px]"
+                >
+                  {preview.sheets.map((sheet, index) => (
+                    <option key={`${sheet.label}-${index}`} value={index}>
+                      {sheet.label}（{sheet.totalRows} 行）
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="h-[300px]">
+              {previewError ? (
+                <div className="h-full flex items-center justify-center px-6 text-center">
+                  <div className="text-[12px] text-rose-600 dark:text-rose-400 leading-relaxed">
+                    读取失败：{previewError}
+                  </div>
+                </div>
+              ) : preview && previewHeaders.length > 0 ? (
+                <DataPreviewTable
+                  columns={previewColumns}
+                  rows={previewRows}
+                  totalRows={previewTotalRows}
+                  truncated={previewTotalRows > previewRows.length}
+                />
+              ) : (
+                <div className="h-full flex items-center justify-center text-[12px] text-[var(--text-muted)]">
+                  {inspecting ? "正在解析表头并生成预览…" : "暂无可预览的数据"}
+                </div>
+              )}
+            </div>
           </section>
         </div>
 
@@ -631,12 +750,13 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
               />
             </div>
 
-            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+              <div className="text-[12px] text-[var(--text-secondary)]">表头识别</div>
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-[12px] text-[var(--text-secondary)]">跳过开头行数</div>
                   <div className="text-[11px] text-[var(--text-muted)] leading-snug">
-                    报表顶部有标题、单位说明等占位行时使用；0 表示首行即表头
+                    顶部有标题、单位说明等占位行时使用；0 表示首行开始找表头
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -651,8 +771,26 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
                   <span className="text-[11.5px] text-[var(--text-muted)]">行</span>
                 </div>
               </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[12px] text-[var(--text-secondary)]">表头行数</div>
+                  <div className="text-[11px] text-[var(--text-muted)] leading-snug">
+                    多级表头选 2 行及以上，列名会自动拍平为「分组/子列」
+                  </div>
+                </div>
+                <select
+                  value={headerRows}
+                  onChange={(e) => setHeaderRows(Number(e.target.value))}
+                  className="h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[12px] shrink-0"
+                >
+                  <option value={0} className="bg-[var(--bg-surface)]">自动识别</option>
+                  <option value={1} className="bg-[var(--bg-surface)]">1 行</option>
+                  <option value={2} className="bg-[var(--bg-surface)]">2 行</option>
+                  <option value={3} className="bg-[var(--bg-surface)]">3 行</option>
+                </select>
+              </div>
               <div className="text-[11px] text-[var(--text-muted)] leading-snug">
-                统一作用于全部文件；个别文件占位行不同时，可在左侧队列对该文件单独设置。
+                跳过行数统一作用于全部文件，个别文件占位行不同时可在左侧队列单独设置。
               </div>
               {overrideCount > 0 && (
                 <button
@@ -766,6 +904,7 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
             addSourceSheetCol,
             skipEmptyRows,
             skipRows,
+            headerRows,
           })
         }
         onExecute={() => void handleExecute()}

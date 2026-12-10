@@ -24,3 +24,11 @@ Thumbs.db
 
 # WorkBuddy 项目记忆
 .workbuddy/
+
+# 本地演示用样例文件
+.demo/
+
+# Android 发布签名密钥本地备份（真实密钥只应存在于 CI Secrets 与你自己的备份中）
+src-tauri/android-signing/
+*.keystore
+*.jks

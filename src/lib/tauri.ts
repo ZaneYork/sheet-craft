@@ -10,7 +10,7 @@ import type {
   InputOptions,
   LaunchAction,
   MergeConfig,
-  MergeHeaderReport,
+  MergeInspection,
   MergeSourceDto,
   PlatformInfo,
   PresetItem,
@@ -334,6 +334,7 @@ export async function previewFile(
   const fullOptions: InputOptions = {
     hasHeader: options?.hasHeader ?? true,
     headerRowIndex: options?.headerRowIndex ?? 0,
+    headerRowCount: options?.headerRowCount ?? 1,
     previewLimit: options?.previewLimit ?? 150,
     sheetName: options?.sheetName ?? null,
     encoding: options?.encoding ?? null,
@@ -383,13 +384,15 @@ export async function executeSplit(params: {
   });
 }
 
-export async function inspectMerge(
-  sources: MergeSourceDto[],
-  allSheets: boolean
-): Promise<MergeHeaderReport> {
-  return callBackend<MergeHeaderReport>("inspect_merge_cmd", {
-    sources,
-    allSheets,
+export async function inspectMerge(params: {
+  sources: MergeSourceDto[];
+  config: MergeConfig;
+  previewLimit?: number;
+}): Promise<MergeInspection> {
+  return callBackend<MergeInspection>("inspect_merge_cmd", {
+    sources: params.sources,
+    config: params.config,
+    previewLimit: params.previewLimit ?? 50,
   });
 }
 

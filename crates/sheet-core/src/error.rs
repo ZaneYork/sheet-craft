@@ -25,6 +25,10 @@ pub enum CoreError {
     #[error("参数配置无效：{0}")]
     InvalidConfig(String),
 
+    /// 输入本身没有可读取的数据（如整本都是空表），通常需要用户检查文件
+    #[error("{0}")]
+    EmptyData(String),
+
     #[error("任务已被用户取消")]
     Cancelled,
 }

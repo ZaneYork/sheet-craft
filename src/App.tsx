@@ -50,6 +50,7 @@ import { ValidateWorkspace } from "@/features/ValidateWorkspace";
 const DEFAULT_OPTIONS: InputOptions = {
   hasHeader: true,
   headerRowIndex: 0,
+  headerRowCount: 1,
   previewLimit: 150,
   sheetName: null,
   encoding: null,

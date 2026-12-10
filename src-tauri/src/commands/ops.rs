@@ -5,9 +5,9 @@ use chrono::Local;
 use serde::Deserialize;
 use sheet_core::io::writer::sanitize_filename;
 use sheet_core::{
-    ConvertConfig, InputOptions, MergeConfig, MergeHeaderReport, MergeInputItem, SplitConfig,
+    ConvertConfig, InputOptions, MergeConfig, MergeInspection, MergeInputItem, SplitConfig,
     SplitDryRunResult, TaskResult, dry_run_split, execute_convert, execute_merge, execute_split,
-    inspect_merge_sources,
+    inspect_and_preview_merge,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -133,8 +133,9 @@ pub async fn execute_split_cmd(
 pub async fn inspect_merge_cmd(
     app: AppHandle,
     sources: Vec<MergeSourceDto>,
-    all_sheets: bool,
-) -> Result<MergeHeaderReport, String> {
+    config: MergeConfig,
+    preview_limit: Option<usize>,
+) -> Result<MergeInspection, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut items = Vec::with_capacity(sources.len());
         for src in sources {
@@ -147,7 +148,8 @@ pub async fn inspect_merge_cmd(
                 selected_sheets: src.selected_sheets,
             });
         }
-        inspect_merge_sources(items, all_sheets).map_err(|e| e.to_string())
+        inspect_and_preview_merge(items, &config, preview_limit.unwrap_or(50))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("表头体检任务异常：{e}"))?

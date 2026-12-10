@@ -41,6 +41,7 @@ interface ReconcileWorkspaceProps {
 const DEFAULT_OPTS: InputOptions = {
   hasHeader: true,
   headerRowIndex: 0,
+  headerRowCount: 1,
   previewLimit: 100,
   sheetName: null,
   encoding: null,

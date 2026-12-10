@@ -87,6 +87,9 @@ pub struct InputOptions {
     pub has_header: bool,
     #[serde(default)]
     pub header_row_index: usize,
+    /// 表头占据的行数：1 = 单行表头，>=2 = 多级表头（自动拍平列名），0 = 自动识别
+    #[serde(default = "default_header_row_count")]
+    pub header_row_count: usize,
     pub encoding: Option<TextEncoding>,
     pub delimiter: Option<char>,
     #[serde(default = "default_preview_limit")]
@@ -95,6 +98,10 @@ pub struct InputOptions {
 
 pub fn default_true() -> bool {
     true
+}
+
+fn default_header_row_count() -> usize {
+    1
 }
 
 fn default_preview_limit() -> usize {
@@ -107,6 +114,7 @@ impl Default for InputOptions {
             sheet_name: None,
             has_header: true,
             header_row_index: 0,
+            header_row_count: 1,
             encoding: None,
             delimiter: None,
             preview_limit: 100,
@@ -129,6 +137,8 @@ pub struct FileInspection {
     pub total_cols: usize,
     pub has_header: bool,
     pub header_row_index: usize,
+    /// 实际识别到的表头行数（多级表头 > 1）
+    pub header_row_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

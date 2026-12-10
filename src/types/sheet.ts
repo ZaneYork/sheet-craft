@@ -39,6 +39,8 @@ export interface InputOptions {
   sheetName?: string | null;
   hasHeader: boolean;
   headerRowIndex: number;
+  /** 表头占据行数：1=单行，>=2=多级表头，0=自动识别 */
+  headerRowCount: number;
   encoding?: TextEncoding | null;
   delimiter?: string | null;
   previewLimit: number;
@@ -57,6 +59,7 @@ export interface FileInspection {
   totalCols: number;
   hasHeader: boolean;
   headerRowIndex: number;
+  headerRowCount: number;
 }
 
 export interface TablePreview {
@@ -220,6 +223,28 @@ export interface MergeHeaderReport {
   commonHeaders: string[];
   totalRows: number;
   sources: MergeSourceHeaderReport[];
+}
+
+export interface MergePreviewSheet {
+  label: string;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+}
+
+export interface MergePreviewResult {
+  mode: MergeOutputMode;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+  previewLimit: number;
+  sourceCount: number;
+  sheets: MergePreviewSheet[];
+}
+
+export interface MergeInspection {
+  report: MergeHeaderReport;
+  preview: MergePreviewResult;
 }
 
 export interface ConvertConfig {

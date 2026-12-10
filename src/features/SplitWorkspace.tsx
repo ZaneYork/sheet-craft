@@ -455,6 +455,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
               onChangeInputOptions({
                 hasHeader: true,
                 headerRowIndex: file.options.headerRowIndex + idx + 1,
+                headerRowCount: 1,
               })
             }
           />
