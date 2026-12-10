@@ -21,3 +21,6 @@ Thumbs.db
 *.log
 .env
 .env.local
+
+# WorkBuddy 项目记忆
+.workbuddy/
