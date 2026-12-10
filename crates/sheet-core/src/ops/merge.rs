@@ -492,4 +492,84 @@ mod tests {
         assert_eq!(preview.rows[0], vec!["a.csv", "张三", "100", ""]);
         assert_eq!(preview.rows[1], vec!["b.csv", "李四", "200", "补缴"]);
     }
+
+    #[test]
+    fn skips_leading_rows_per_source_when_inspecting_and_merging() {
+        // 首行不是表头：顶部留有标题行与导出说明行
+        let csv_with_preamble = "某某公司流水明细\n导出时间：2026-12-01\n姓名,金额\n张三,100\n";
+        let csv_plain = "姓名,金额\n李四,200\n";
+
+        let skip_two = InputOptions {
+            header_row_index: 2,
+            ..InputOptions::default()
+        };
+        let plain = InputOptions::default();
+
+        let report = inspect_merge_sources(
+            vec![
+                MergeInputItem {
+                    reader: Cursor::new(csv_with_preamble.as_bytes()),
+                    file_name: "带标题.csv".to_string(),
+                    options: skip_two.clone(),
+                    selected_sheets: None,
+                },
+                MergeInputItem {
+                    reader: Cursor::new(csv_plain.as_bytes()),
+                    file_name: "普通.csv".to_string(),
+                    options: plain.clone(),
+                    selected_sheets: None,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+        assert!(report.all_identical);
+        assert_eq!(report.union_headers, vec!["姓名", "金额"]);
+        assert_eq!(report.total_rows, 2);
+
+        let dir = tempdir().unwrap();
+        let cfg = MergeConfig {
+            alignment: HeaderAlignment::Union,
+            output_mode: MergeOutputMode::SingleSheet,
+            output_format: OutputFormat::Xlsx,
+            all_sheets: false,
+            add_source_file_col: false,
+            add_source_sheet_col: false,
+            skip_empty_rows: true,
+            output_name: "跳过行合并".to_string(),
+            excel_style: ExcelStyleOptions::default(),
+            csv_options: CsvWriteOptions::default(),
+        };
+
+        let res = execute_merge(
+            vec![
+                MergeInputItem {
+                    reader: Cursor::new(csv_with_preamble.as_bytes()),
+                    file_name: "带标题.csv".to_string(),
+                    options: skip_two,
+                    selected_sheets: None,
+                },
+                MergeInputItem {
+                    reader: Cursor::new(csv_plain.as_bytes()),
+                    file_name: "普通.csv".to_string(),
+                    options: plain,
+                    selected_sheets: None,
+                },
+            ],
+            &cfg,
+            dir.path(),
+            "m2",
+            None,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.total_rows, 2);
+        let preview = preview_path(Path::new(&res.output_path), &InputOptions::default()).unwrap();
+        assert_eq!(preview.columns[0].name, "姓名");
+        assert_eq!(preview.columns[1].name, "金额");
+        assert_eq!(preview.rows[0], vec!["张三", "100"]);
+        assert_eq!(preview.rows[1], vec!["李四", "200"]);
+    }
 }

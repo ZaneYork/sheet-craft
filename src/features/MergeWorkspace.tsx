@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type {
   HeaderAlignment,
+  InputOptions,
   MergeConfig,
   MergeHeaderReport,
   MergeOutputMode,
@@ -33,6 +34,12 @@ import {
 } from "@/lib/tauri";
 import { FileDropZone } from "@/components/FileDropZone";
 import { ExecutionFooter } from "@/components/ExecutionFooter";
+
+/** 最多允许跳过 200 行，避免误输入导致整表被吞掉 */
+const MAX_SKIP_ROWS = 200;
+
+const clampSkip = (value: number): number =>
+  Math.max(0, Math.min(MAX_SKIP_ROWS, Math.trunc(Number.isFinite(value) ? value : 0)));
 
 interface MergeWorkspaceProps {
   files: string[];
@@ -63,6 +70,8 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
   const [addSourceFileCol, setAddSourceFileCol] = useState<boolean>(false);
   const [addSourceSheetCol, setAddSourceSheetCol] = useState<boolean>(false);
   const [skipEmptyRows, setSkipEmptyRows] = useState<boolean>(true);
+  const [skipRows, setSkipRows] = useState<number>(0);
+  const [fileSkipRows, setFileSkipRows] = useState<Record<string, number>>({});
   const [outputName, setOutputName] = useState<string>("合并结果");
   const [outputDir, setOutputDir] = useState<string | null>(null);
 
@@ -88,6 +97,10 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     if (typeof appliedPreset.addSourceFileCol === "boolean") setAddSourceFileCol(appliedPreset.addSourceFileCol);
     if (typeof appliedPreset.addSourceSheetCol === "boolean") setAddSourceSheetCol(appliedPreset.addSourceSheetCol);
     if (typeof appliedPreset.skipEmptyRows === "boolean") setSkipEmptyRows(appliedPreset.skipEmptyRows);
+    if (typeof appliedPreset.skipRows === "number") {
+      setSkipRows(clampSkip(appliedPreset.skipRows));
+      setFileSkipRows({});
+    }
   }, [appliedPreset]);
 
   useEffect(() => {
@@ -102,40 +115,43 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     return () => unlisten?.();
   }, []);
 
-  // Automatically run Header Health Check whenever file list or allSheets changes
+  // Automatically run Header Health Check whenever file list, sheet scope or skip-rows changes
   useEffect(() => {
     if (files.length === 0) {
       setReport(null);
       setResult(null);
+      setInspecting(false);
       return;
     }
     if (!isTauriRuntime()) {
       setReport(null);
+      setInspecting(false);
       return;
     }
     let cancelled = false;
     setInspecting(true);
-    inspectMerge(
-      files.map((p) => ({ path: p, displayName: extractFileName(p) })),
-      allSheets
-    )
-      .then((rep) => {
-        if (!cancelled) setReport(rep);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setReport(null);
-          onNotify(`表头体检失败：${String(err)}`, true);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setInspecting(false);
-      });
+    // Debounce so that typing a skip count doesn't trigger repeated full reads
+    const timer = window.setTimeout(() => {
+      inspectMerge(buildSources(), allSheets)
+        .then((rep) => {
+          if (!cancelled) setReport(rep);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setReport(null);
+            onNotify(`表头体检失败：${String(err)}`, true);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setInspecting(false);
+        });
+    }, 300);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [files, allSheets, onNotify]);
+  }, [files, allSheets, skipRows, fileSkipRows, onNotify]);
 
   const handleAddFiles = async () => {
     if (!isTauriRuntime()) {
@@ -165,8 +181,52 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
   };
 
   const removeItem = (index: number) => {
+    const target = files[index];
     onChangeFiles(files.filter((_, i) => i !== index));
+    setFileSkipRows((prev) => {
+      if (prev[target] === undefined) return prev;
+      const next = { ...prev };
+      delete next[target];
+      return next;
+    });
   };
+
+  const clearFiles = () => {
+    onChangeFiles([]);
+    setFileSkipRows({});
+  };
+
+  /** 单个文件实际生效的跳过行数：单独设置优先，否则跟随全局 */
+  const skipFor = (path: string) => fileSkipRows[path] ?? skipRows;
+
+  const setFileSkip = (path: string, raw: number) => {
+    const value = clampSkip(raw);
+    setFileSkipRows((prev) => {
+      const next = { ...prev };
+      // 与全局值一致时视为"跟随全局"，避免留下无意义的个别设置
+      if (value === skipRows) delete next[path];
+      else next[path] = value;
+      return next;
+    });
+  };
+
+  const overrideCount = files.filter((p) => fileSkipRows[p] !== undefined).length;
+
+  const sourceOptions = (path: string): InputOptions => ({
+    sheetName: null,
+    hasHeader: true,
+    headerRowIndex: skipFor(path),
+    encoding: null,
+    delimiter: null,
+    previewLimit: 150,
+  });
+
+  const buildSources = () =>
+    files.map((p) => ({
+      path: p,
+      displayName: extractFileName(p),
+      options: sourceOptions(p),
+    }));
 
   const buildConfig = (): MergeConfig => ({
     alignment,
@@ -211,7 +271,7 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
     try {
       const res = await executeMerge({
         taskId,
-        sources: files.map((p) => ({ path: p, displayName: extractFileName(p) })),
+        sources: buildSources(),
         config: buildConfig(),
         outputDir,
       });
@@ -293,7 +353,7 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
                 待合并队列（{files.length} 个文件）
               </h2>
               <p className="text-[11.5px] text-[var(--text-muted)]">
-                将按下方顺序合并，支持继续拖入新文件或调整先后顺序
+                按下方顺序合并；可为单个文件设置跳过开头行数（就地输入），支持继续拖入或调整顺序
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -307,7 +367,7 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onChangeFiles([])}
+                onClick={clearFiles}
                 className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[12px] text-[var(--text-secondary)] cursor-pointer"
               >
                 清空
@@ -337,6 +397,25 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
+                  <label
+                    title="跳过该文件开头 N 行再读取表头（适用于顶部有标题、单位说明等占位行）"
+                    className={`inline-flex items-center gap-1 h-7 px-1.5 rounded-md border text-[11px] tabular-nums transition-colors cursor-text ${
+                      skipFor(fp) > 0 || fileSkipRows[fp] !== undefined
+                        ? "border-indigo-500/40 bg-[var(--accent-soft)] text-indigo-600 dark:text-indigo-400"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    <span>跳过</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={MAX_SKIP_ROWS}
+                      value={skipFor(fp)}
+                      onChange={(e) => setFileSkip(fp, Number(e.target.value))}
+                      className="w-7 bg-transparent text-center font-medium text-[var(--text-primary)] tabular-nums focus:outline-none"
+                    />
+                    <span>行</span>
+                  </label>
                   <button
                     type="button"
                     disabled={idx === 0}
@@ -552,6 +631,40 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
               />
             </div>
 
+            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[12px] text-[var(--text-secondary)]">跳过开头行数</div>
+                  <div className="text-[11px] text-[var(--text-muted)] leading-snug">
+                    报表顶部有标题、单位说明等占位行时使用；0 表示首行即表头
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    type="number"
+                    min={0}
+                    max={MAX_SKIP_ROWS}
+                    value={skipRows}
+                    onChange={(e) => setSkipRows(clampSkip(Number(e.target.value)))}
+                    className="w-14 h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-center tabular-nums text-[12.5px] focus:outline-none focus:border-indigo-500"
+                  />
+                  <span className="text-[11.5px] text-[var(--text-muted)]">行</span>
+                </div>
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] leading-snug">
+                统一作用于全部文件；个别文件占位行不同时，可在左侧队列对该文件单独设置。
+              </div>
+              {overrideCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFileSkipRows({})}
+                  className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  已有 {overrideCount} 个文件单独设置，点击恢复为统一值
+                </button>
+              )}
+            </div>
+
             {outputMode === "single_sheet" && (
               <div className="grid grid-cols-2 gap-2">
                 <select
@@ -652,6 +765,7 @@ export const MergeWorkspace: React.FC<MergeWorkspaceProps> = ({
             addSourceFileCol,
             addSourceSheetCol,
             skipEmptyRows,
+            skipRows,
           })
         }
         onExecute={() => void handleExecute()}
