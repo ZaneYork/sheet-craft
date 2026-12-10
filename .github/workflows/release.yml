@@ -43,6 +43,10 @@ jobs:
           - **Linux (x64 / 海光 / 兆芯，零依赖静态版)**：`linux_x64.deb` / `linux_x64.rpm` / `linux_x64.tar.gz`（免 glibc 高版本与 WebKitGTK 依赖，兼容统信 UOS 20/25、银河麒麟 V10/V11 及各主流 Linux）
           - **Linux (ARM64 / 飞腾 / 鲲鹏，零依赖静态版)**：`linux_arm64.deb` / `linux_arm64.rpm` / `linux_arm64.tar.gz`
           - **Android (arm64)**：`android_arm64.apk`
+
+          > **升级说明**：各平台均可直接安装新版本覆盖旧版本，**无需先卸载**。
+          > 仅 Android 0.1.6 及更早版本例外：当时每次构建使用的是随机临时签名，升级到 0.1.7 及之后需卸载一次；
+          > 从 0.1.7 起 APK 使用固定签名且 versionCode 递增，后续升级都可以直接覆盖安装。
           EOF
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
@@ -267,6 +271,25 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Verify Android signing secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$KEYSTORE_B64" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "$KEY_ALIAS" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "$STORE_PASS" ] || missing+=("ANDROID_STORE_PASSWORD")
+          [ -n "$KEY_PASS" ] || missing+=("ANDROID_KEY_PASSWORD")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "❌ 缺少 Android 签名密钥：${missing[*]}" >&2
+            echo "   每次构建都必须用同一把密钥签名，否则用户无法覆盖升级、只能先卸载。" >&2
+            exit 1
+          fi
+
       - name: Initialize & Build Tauri Android APK
         run: |
           npx tauri android init --ci --skip-targets-install
@@ -276,45 +299,23 @@ jobs:
           cp -rf src-tauri/icons/android/mipmap-* src-tauri/gen/android/app/src/main/res/
           npx tauri android build --apk --target aarch64 --ci
 
-      - name: Sign Android APK
+      - name: Sign Android APK (stable release key)
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          APKSIGNER="${ANDROID_HOME}/build-tools/34.0.0/apksigner"
-          ZIPALIGN="${ANDROID_HOME}/build-tools/34.0.0/zipalign"
           VERSION="${RELEASE_TAG#v}"
           RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           if [ -z "$RAW_APK" ]; then
             echo "No APK produced!" >&2
             exit 1
           fi
-          "$ZIPALIGN" -f 4 "$RAW_APK" aligned.apk
-
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > release.keystore
-            "$APKSIGNER" sign \
-              --ks release.keystore \
-              --ks-key-alias "$KEY_ALIAS" \
-              --ks-pass "pass:${STORE_PASS}" \
-              --key-pass "pass:${KEY_PASS}" \
-              --out "SheetCraft_${VERSION}_android_arm64.apk" \
-              aligned.apk
-          else
-            keytool -genkeypair -v -keystore debug.keystore -storepass android \
-              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
-              -validity 10000 -dname "CN=SheetCraft,O=SheetCraft,C=CN"
-            "$APKSIGNER" sign \
-              --ks debug.keystore \
-              --ks-key-alias androiddebugkey \
-              --ks-pass pass:android \
-              --key-pass pass:android \
-              --out "SheetCraft_${VERSION}_android_arm64.apk" \
-              aligned.apk
-          fi
+          bash scripts/android-sign.sh \
+            "$RAW_APK" \
+            "SheetCraft_${VERSION}_android_arm64.apk"
 
       - name: Upload Android APK to GitHub Release
         env:
