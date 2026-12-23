@@ -37,6 +37,8 @@ export interface SheetInfo {
 
 export interface InputOptions {
   sheetName?: string | null;
+  selectedSheets?: string[] | null;
+  includeSheetCol?: boolean;
   hasHeader: boolean;
   headerRowIndex: number;
   /** 表头占据行数：1=单行，>=2=多级表头，0=自动识别 */
@@ -52,6 +54,7 @@ export interface FileInspection {
   format: FileFormat;
   sheets: SheetInfo[];
   activeSheet: string | null;
+  activeSheets?: string[];
   detectedEncoding: TextEncoding | null;
   detectedDelimiter: string | null;
   headerDelimiter: string | null;
@@ -60,6 +63,8 @@ export interface FileInspection {
   hasHeader: boolean;
   headerRowIndex: number;
   headerRowCount: number;
+  autoHeaderDetected?: boolean;
+  headerNotice?: string | null;
 }
 
 export interface TablePreview {
@@ -67,6 +72,8 @@ export interface TablePreview {
   columns: ColumnMeta[];
   rows: string[][];
   truncated: boolean;
+  rawRows?: string[][];
+  rawRowCount?: number;
 }
 
 export interface PlatformInfo {
@@ -186,6 +193,23 @@ export interface SplitDryRunResult {
   truncatedGroups: number;
 }
 
+export interface SplitPreviewGroup {
+  label: string;
+  outputName: string;
+  rowCount: number;
+  rows: string[][];
+}
+
+export interface SplitPreviewResult {
+  totalRows: number;
+  groupCount: number;
+  headers: string[];
+  outputSummary: string;
+  primaryOutputName: string;
+  groups: SplitPreviewGroup[];
+  truncatedGroups: number;
+}
+
 export type HeaderAlignment = "union" | "intersection" | "positional";
 export type MergeOutputMode = "single_sheet" | "multi_sheet";
 
@@ -205,6 +229,7 @@ export interface MergeConfig {
   addSourceSheetCol: boolean;
   skipEmptyRows: boolean;
   outputName: string;
+  columnAliases?: Record<string, string>;
   excelStyle: ExcelStyleOptions;
   csvOptions: CsvWriteOptions;
 }
@@ -232,6 +257,15 @@ export interface MergePreviewSheet {
   totalRows: number;
 }
 
+export interface MergeFileMeta {
+  fileName: string;
+  sheets: SheetInfo[];
+  selectedSheets: string[];
+  detectedHeaderRow: number;
+  detectedHeaderCount: number;
+  rawRows: string[][];
+}
+
 export interface MergePreviewResult {
   mode: MergeOutputMode;
   headers: string[];
@@ -239,20 +273,42 @@ export interface MergePreviewResult {
   totalRows: number;
   previewLimit: number;
   sourceCount: number;
+  outputFileName?: string;
   sheets: MergePreviewSheet[];
 }
 
 export interface MergeInspection {
   report: MergeHeaderReport;
   preview: MergePreviewResult;
+  files?: MergeFileMeta[];
 }
 
 export interface ConvertConfig {
   targetFormat: OutputFormat;
   exportAllSheets: boolean;
+  selectedSheets?: string[] | null;
   packageZip: boolean;
   excelStyle: ExcelStyleOptions;
   csvOptions: CsvWriteOptions;
+}
+
+export interface ConvertPreviewSheet {
+  sourceSheet: string | null;
+  outputName: string;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+  textPreview: string | null;
+}
+
+export interface ConvertPreviewResult {
+  targetFormat: OutputFormat;
+  isZip: boolean;
+  primaryOutputName: string;
+  outputFiles: string[];
+  totalRows: number;
+  sheetCount: number;
+  sheets: ConvertPreviewSheet[];
 }
 
 // ==================== M3: Clean ====================
@@ -363,6 +419,9 @@ export interface ReconcileSummary {
   onlyMainCount: number;
   onlySecondaryCount: number;
   diffCount: number;
+  outputFileName?: string;
+  outputSheets?: string[];
+  summaryRows?: string[][];
   matchedPreview: ReconcilePreviewTable;
   onlyMainPreview: ReconcilePreviewTable;
   onlySecondaryPreview: ReconcilePreviewTable;
@@ -402,6 +461,10 @@ export interface ValidatePreviewResult {
   invalidRows: number;
   headers: string[];
   invalidSampleRows: string[][];
+  exportMode: ValidationExportMode;
+  exportHeaders: string[];
+  exportRows: string[][];
+  exportTotalRows: number;
 }
 
 export type AggFunc = "count" | "distinct_count" | "sum" | "avg" | "min" | "max";

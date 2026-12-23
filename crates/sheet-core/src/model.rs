@@ -83,6 +83,10 @@ pub struct SheetInfo {
 #[serde(rename_all = "camelCase")]
 pub struct InputOptions {
     pub sheet_name: Option<String>,
+    #[serde(default)]
+    pub selected_sheets: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_sheet_col: bool,
     #[serde(default = "default_true")]
     pub has_header: bool,
     #[serde(default)]
@@ -101,7 +105,7 @@ pub fn default_true() -> bool {
 }
 
 fn default_header_row_count() -> usize {
-    1
+    0
 }
 
 fn default_preview_limit() -> usize {
@@ -112,9 +116,11 @@ impl Default for InputOptions {
     fn default() -> Self {
         Self {
             sheet_name: None,
+            selected_sheets: None,
+            include_sheet_col: false,
             has_header: true,
             header_row_index: 0,
-            header_row_count: 1,
+            header_row_count: 0,
             encoding: None,
             delimiter: None,
             preview_limit: 100,
@@ -130,6 +136,8 @@ pub struct FileInspection {
     pub format: FileFormat,
     pub sheets: Vec<SheetInfo>,
     pub active_sheet: Option<String>,
+    #[serde(default)]
+    pub active_sheets: Vec<String>,
     pub detected_encoding: Option<TextEncoding>,
     pub detected_delimiter: Option<char>,
     pub header_delimiter: Option<char>,
@@ -139,6 +147,10 @@ pub struct FileInspection {
     pub header_row_index: usize,
     /// 实际识别到的表头行数（多级表头 > 1）
     pub header_row_count: usize,
+    #[serde(default)]
+    pub auto_header_detected: bool,
+    #[serde(default)]
+    pub header_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +160,10 @@ pub struct TablePreview {
     pub columns: Vec<ColumnMeta>,
     pub rows: Vec<Vec<String>>,
     pub truncated: bool,
+    #[serde(default)]
+    pub raw_rows: Vec<Vec<String>>,
+    #[serde(default)]
+    pub raw_row_count: usize,
 }
 
 /// Full in-memory table representation used by grouping/merge/analysis operations.

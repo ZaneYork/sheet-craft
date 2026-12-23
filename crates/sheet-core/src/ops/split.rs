@@ -13,6 +13,7 @@ use crate::io::reader::{read_table_source, stream_source_rows};
 use crate::io::writer::{
     OutputSink, build_csv_bytes, build_xlsx_bytes, sanitize_filename,
 };
+use crate::io::text_guard::sanitize_sheet_name;
 use crate::model::{
     CsvWriteOptions, ExcelStyleOptions, InputOptions, OutputFormat, ProgressUpdate, TaskResult,
     default_true,
@@ -99,6 +100,27 @@ pub struct SplitDryRunResult {
     pub total_rows: usize,
     pub group_count: usize,
     pub groups: Vec<SplitGroupSummary>,
+    pub truncated_groups: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitPreviewGroup {
+    pub label: String,
+    pub output_name: String,
+    pub row_count: usize,
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitPreviewResult {
+    pub total_rows: usize,
+    pub group_count: usize,
+    pub headers: Vec<String>,
+    pub output_summary: String,
+    pub primary_output_name: String,
+    pub groups: Vec<SplitPreviewGroup>,
     pub truncated_groups: usize,
 }
 
@@ -347,6 +369,361 @@ pub fn dry_run_split<R: Read + Seek>(
             Ok(SplitDryRunResult {
                 total_rows: table.rows.len(),
                 group_count,
+                truncated_groups: group_count.saturating_sub(groups.len()),
+                groups,
+            })
+        }
+    }
+}
+
+/// Compute an exact full-file split preview with exact output names and projected sample rows.
+pub fn preview_split<R: Read + Seek>(
+    reader: R,
+    file_name: &str,
+    input_opts: &InputOptions,
+    config: &SplitConfig,
+    max_groups: usize,
+    rows_per_group: usize,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<SplitPreviewResult> {
+    let g_cap = max_groups.max(1);
+    let r_cap = rows_per_group.max(1);
+    let stem = file_stem(file_name);
+    let safe_stem = sanitize_filename(&stem);
+    let ext = match config.output_format {
+        OutputFormat::Xlsx => "xlsx",
+        OutputFormat::Csv => "csv",
+        OutputFormat::Txt => "txt",
+    };
+
+    let build_output_meta = |group_count: usize| -> (String, String) {
+        match config.output_target {
+            SplitOutputTarget::MultiSheet => {
+                let name = format!("{safe_stem}_分表.xlsx");
+                let summary = format!("将生成包含 {group_count} 个工作表的 Excel：{name}");
+                (name, summary)
+            }
+            SplitOutputTarget::MultiFile if config.package_zip => {
+                let name = format!("{safe_stem}_拆分.zip");
+                let summary = format!("将生成 {group_count} 个 .{ext} 文件并打包为 {name}");
+                (name, summary)
+            }
+            SplitOutputTarget::MultiFile => {
+                let name = format!("{group_count} 个 .{ext} 文件");
+                let summary = format!("将向输出文件夹写入 {group_count} 个 .{ext} 文件");
+                (name, summary)
+            }
+        }
+    };
+
+    let compute_out_name = |raw_label: &str,
+                            part_num: usize,
+                            used_sheets: &mut HashSet<String>,
+                            used_files: &mut HashSet<String>|
+     -> String {
+        match config.output_target {
+            SplitOutputTarget::MultiSheet => sanitize_sheet_name(raw_label, used_sheets),
+            SplitOutputTarget::MultiFile => render_filename(
+                &config.name_template,
+                &stem,
+                raw_label,
+                part_num,
+                ext,
+                used_files,
+            ),
+        }
+    };
+
+    match &config.mode {
+        SplitMode::Rows { max_rows } => {
+            let chunk = (*max_rows).max(1);
+            let mut total = 0usize;
+            let mut group_samples: Vec<Vec<Vec<String>>> = Vec::new();
+
+            let ((_, out_headers), _) = stream_source_rows(
+                reader,
+                file_name,
+                input_opts,
+                cancel,
+                |headers| {
+                    resolve_column_projection(
+                        &headers,
+                        config.selected_columns.as_deref(),
+                        config.add_seq_col,
+                    )
+                },
+                |(col_indices, _), row| {
+                    let group_idx = total / chunk;
+                    let row_in_group = total % chunk;
+                    total += 1;
+
+                    if group_idx < g_cap && row_in_group < r_cap {
+                        if group_samples.len() <= group_idx {
+                            group_samples.resize_with(group_idx + 1, Vec::new);
+                        }
+                        let mut projected = Vec::with_capacity(
+                            col_indices.len() + usize::from(config.add_seq_col),
+                        );
+                        if config.add_seq_col {
+                            projected.push((row_in_group + 1).to_string());
+                        }
+                        for &ci in col_indices {
+                            projected.push(row.get(ci).cloned().unwrap_or_default());
+                        }
+                        group_samples[group_idx].push(projected);
+                    }
+                    Ok(())
+                },
+            )?;
+
+            let group_count = if total == 0 { 0 } else { total.div_ceil(chunk) };
+            let mut used_sheets = HashSet::new();
+            let mut used_files = HashSet::new();
+            let mut groups = Vec::with_capacity(group_count.min(g_cap));
+
+            for i in 0..group_count.min(g_cap) {
+                let rows_in_part = if i + 1 == group_count {
+                    total - i * chunk
+                } else {
+                    chunk
+                };
+                let label = format!("第 {:04} 份", i + 1);
+                let out_token = match config.output_target {
+                    SplitOutputTarget::MultiSheet => format!("Part_{:04}", i + 1),
+                    SplitOutputTarget::MultiFile => format!("{:04}", i + 1),
+                };
+                let output_name =
+                    compute_out_name(&out_token, i + 1, &mut used_sheets, &mut used_files);
+                let rows = group_samples.get_mut(i).map(std::mem::take).unwrap_or_default();
+                groups.push(SplitPreviewGroup {
+                    label,
+                    output_name,
+                    row_count: rows_in_part,
+                    rows,
+                });
+            }
+
+            let (primary_output_name, output_summary) = build_output_meta(group_count);
+            Ok(SplitPreviewResult {
+                total_rows: total,
+                group_count,
+                headers: out_headers,
+                output_summary,
+                primary_output_name,
+                truncated_groups: group_count.saturating_sub(groups.len()),
+                groups,
+            })
+        }
+        SplitMode::Column {
+            column_name,
+            skip_empty,
+            empty_label,
+        } => {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut order: Vec<String> = Vec::new();
+            let mut samples: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+            let mut total = 0usize;
+
+            let ((_, _, out_headers), _) = stream_source_rows(
+                reader,
+                file_name,
+                input_opts,
+                cancel,
+                |headers| {
+                    let split_idx = headers
+                        .iter()
+                        .position(|h| h == column_name)
+                        .ok_or_else(|| {
+                            CoreError::InvalidConfig(format!("拆分列「{column_name}」不存在"))
+                        })?;
+                    let (col_indices, out_headers) = resolve_column_projection(
+                        &headers,
+                        config.selected_columns.as_deref(),
+                        config.add_seq_col,
+                    )?;
+                    Ok((split_idx, col_indices, out_headers))
+                },
+                |(split_idx, col_indices, _), row| {
+                    let val = row.get(*split_idx).map(|s| s.trim()).unwrap_or("");
+                    if val.is_empty() && *skip_empty {
+                        return Ok(());
+                    }
+                    let key = if val.is_empty() {
+                        empty_label.clone()
+                    } else {
+                        val.to_string()
+                    };
+                    let entry = counts.entry(key.clone()).or_insert_with(|| {
+                        order.push(key.clone());
+                        0
+                    });
+                    *entry += 1;
+                    let count_now = *entry;
+                    total += 1;
+
+                    let should_track = if samples.contains_key(&key) {
+                        true
+                    } else if samples.len() < g_cap {
+                        true
+                    } else if config.sort_groups {
+                        if let Some(max_key) = samples.keys().max().cloned() {
+                            if key < max_key {
+                                samples.remove(&max_key);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if should_track && count_now <= r_cap {
+                        let mut projected = Vec::with_capacity(
+                            col_indices.len() + usize::from(config.add_seq_col),
+                        );
+                        if config.add_seq_col {
+                            projected.push(count_now.to_string());
+                        }
+                        for &ci in col_indices {
+                            projected.push(row.get(ci).cloned().unwrap_or_default());
+                        }
+                        samples.entry(key).or_default().push(projected);
+                    }
+                    Ok(())
+                },
+            )?;
+
+            if config.sort_groups {
+                order.sort();
+            }
+            let group_count = order.len();
+            let mut used_sheets = HashSet::new();
+            let mut used_files = HashSet::new();
+            let groups: Vec<SplitPreviewGroup> = order
+                .into_iter()
+                .take(g_cap)
+                .enumerate()
+                .map(|(idx, k)| {
+                    let output_name =
+                        compute_out_name(&k, idx + 1, &mut used_sheets, &mut used_files);
+                    let row_count = counts[&k];
+                    let rows = samples.remove(&k).unwrap_or_default();
+                    SplitPreviewGroup {
+                        label: k,
+                        output_name,
+                        row_count,
+                        rows,
+                    }
+                })
+                .collect();
+
+            let (primary_output_name, output_summary) = build_output_meta(group_count);
+            Ok(SplitPreviewResult {
+                total_rows: total,
+                group_count,
+                headers: out_headers,
+                output_summary,
+                primary_output_name,
+                truncated_groups: group_count.saturating_sub(groups.len()),
+                groups,
+            })
+        }
+        SplitMode::Date {
+            column_name,
+            granularity,
+            custom_months,
+            custom_format,
+        } => {
+            let table = read_table_source(reader, file_name, input_opts, cancel)?;
+            let col_idx = table
+                .headers
+                .iter()
+                .position(|h| h == column_name)
+                .ok_or_else(|| {
+                    CoreError::InvalidConfig(format!("日期列「{column_name}」不存在"))
+                })?;
+            let (col_indices, out_headers) = resolve_column_projection(
+                &table.headers,
+                config.selected_columns.as_deref(),
+                config.add_seq_col,
+            )?;
+
+            let parsed_dates: Vec<_> = table
+                .rows
+                .iter()
+                .map(|r| {
+                    r.get(col_idx)
+                        .and_then(|v| parse_flexible_date(v, custom_format.as_deref()))
+                })
+                .collect();
+
+            let anchor = parsed_dates
+                .iter()
+                .flatten()
+                .map(|d| d.year() * 12 + (d.month() as i32 - 1))
+                .min();
+
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut samples: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+            let total = table.rows.len();
+
+            for (row, d_opt) in table.rows.into_iter().zip(parsed_dates.into_iter()) {
+                let key = match d_opt {
+                    Some(d) => date_bucket_label(d, *granularity, *custom_months, anchor),
+                    None => "无效日期".to_string(),
+                };
+                let count_now = {
+                    let c = counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                if count_now <= r_cap {
+                    let mut projected = Vec::with_capacity(
+                        col_indices.len() + usize::from(config.add_seq_col),
+                    );
+                    if config.add_seq_col {
+                        projected.push(count_now.to_string());
+                    }
+                    for &ci in &col_indices {
+                        projected.push(row.get(ci).cloned().unwrap_or_default());
+                    }
+                    samples.entry(key).or_default().push(projected);
+                }
+            }
+
+            let mut keys: Vec<String> = counts.keys().cloned().collect();
+            keys.sort();
+            let group_count = keys.len();
+            let mut used_sheets = HashSet::new();
+            let mut used_files = HashSet::new();
+            let groups: Vec<SplitPreviewGroup> = keys
+                .into_iter()
+                .take(g_cap)
+                .enumerate()
+                .map(|(idx, k)| {
+                    let output_name =
+                        compute_out_name(&k, idx + 1, &mut used_sheets, &mut used_files);
+                    let row_count = counts[&k];
+                    let rows = samples.remove(&k).unwrap_or_default();
+                    SplitPreviewGroup {
+                        label: k,
+                        output_name,
+                        row_count,
+                        rows,
+                    }
+                })
+                .collect();
+
+            let (primary_output_name, output_summary) = build_output_meta(group_count);
+            Ok(SplitPreviewResult {
+                total_rows: total,
+                group_count,
+                headers: out_headers,
+                output_summary,
+                primary_output_name,
                 truncated_groups: group_count.saturating_sub(groups.len()),
                 groups,
             })
@@ -789,5 +1166,108 @@ mod tests {
         assert!(zip_res.is_zip);
         assert_eq!(zip_res.generated_files.len(), 2);
         assert!(Path::new(&zip_res.output_path).exists());
+    }
+
+    #[test]
+    fn previews_split_rows_column_and_date_with_exact_names_and_seq() {
+        let csv_data = "部门,姓名,日期\n研发部,张三,2025-02-14\n产品部,李四,2025-03-01\n研发部,王五,2025-02-20\n";
+
+        // Rows mode -> MultiFile + ZIP
+        let rows_cfg = SplitConfig {
+            mode: SplitMode::Rows { max_rows: 2 },
+            output_target: SplitOutputTarget::MultiFile,
+            output_format: OutputFormat::Csv,
+            csv_options: CsvWriteOptions::default(),
+            excel_style: ExcelStyleOptions::default(),
+            package_zip: true,
+            name_template: "{name}_{index}".to_string(),
+            add_seq_col: true,
+            selected_columns: Some(vec!["姓名".into()]),
+            sort_groups: true,
+        };
+        let rows_prev = preview_split(
+            Cursor::new(csv_data.as_bytes()),
+            "员工.csv",
+            &InputOptions::default(),
+            &rows_cfg,
+            10,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows_prev.total_rows, 3);
+        assert_eq!(rows_prev.group_count, 2);
+        assert_eq!(rows_prev.headers, vec!["序号", "姓名"]);
+        assert_eq!(rows_prev.primary_output_name, "员工_拆分.zip");
+        assert_eq!(rows_prev.groups[0].output_name, "员工_0001.csv");
+        assert_eq!(rows_prev.groups[0].rows[0], vec!["1", "张三"]);
+        assert_eq!(rows_prev.groups[1].rows[0], vec!["1", "王五"]);
+
+        // Column mode -> MultiSheet
+        let col_cfg = SplitConfig {
+            mode: SplitMode::Column {
+                column_name: "部门".into(),
+                skip_empty: true,
+                empty_label: "未分类".into(),
+            },
+            output_target: SplitOutputTarget::MultiSheet,
+            output_format: OutputFormat::Xlsx,
+            csv_options: CsvWriteOptions::default(),
+            excel_style: ExcelStyleOptions::default(),
+            package_zip: false,
+            name_template: "{group}_{name}".to_string(),
+            add_seq_col: true,
+            selected_columns: None,
+            sort_groups: true,
+        };
+        let col_prev = preview_split(
+            Cursor::new(csv_data.as_bytes()),
+            "员工.csv",
+            &InputOptions::default(),
+            &col_cfg,
+            10,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(col_prev.primary_output_name, "员工_分表.xlsx");
+        assert_eq!(col_prev.groups[0].label, "产品部");
+        assert_eq!(col_prev.groups[0].output_name, "产品部");
+        assert_eq!(col_prev.groups[1].label, "研发部");
+        assert_eq!(col_prev.groups[1].row_count, 2);
+        assert_eq!(col_prev.groups[1].rows[1][0], "2");
+
+        // Date mode -> MultiFile
+        let date_cfg = SplitConfig {
+            mode: SplitMode::Date {
+                column_name: "日期".into(),
+                granularity: DateGranularity::Month,
+                custom_months: 1,
+                custom_format: None,
+            },
+            output_target: SplitOutputTarget::MultiFile,
+            output_format: OutputFormat::Xlsx,
+            csv_options: CsvWriteOptions::default(),
+            excel_style: ExcelStyleOptions::default(),
+            package_zip: false,
+            name_template: "{group}_{name}".to_string(),
+            add_seq_col: false,
+            selected_columns: None,
+            sort_groups: true,
+        };
+        let date_prev = preview_split(
+            Cursor::new(csv_data.as_bytes()),
+            "员工.csv",
+            &InputOptions::default(),
+            &date_cfg,
+            10,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(date_prev.group_count, 2);
+        assert_eq!(date_prev.groups[0].output_name, "2025-02_员工.xlsx");
+        assert_eq!(date_prev.groups[0].row_count, 2);
+        assert_eq!(date_prev.groups[1].output_name, "2025-03_员工.xlsx");
     }
 }

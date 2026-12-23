@@ -4,7 +4,6 @@ import {
   BarChart3,
   CheckCircle2,
   Plus,
-  RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
   Table2,
@@ -38,6 +37,7 @@ import {
 } from "@/lib/tauri";
 import { FileDropZone } from "@/components/FileDropZone";
 import { FileContextBar } from "@/components/FileContextBar";
+import { OutputPreviewBanner } from "@/components/OutputPreviewBanner";
 import { DataPreviewTable } from "@/components/DataPreviewTable";
 import { ExecutionFooter } from "@/components/ExecutionFooter";
 
@@ -68,6 +68,7 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
 }) => {
   const [mobileTab, setMobileTab] = useState<"config" | "preview">("config");
   const [subMode, setSubMode] = useState<"validate" | "summarize">("validate");
+  const [previewMode, setPreviewMode] = useState<"output" | "source">("source");
 
   // Validate state
   const [rules, setRules] = useState<ValidationRule[]>([]);
@@ -106,9 +107,12 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
     if (!appliedPreset) return;
     if (appliedPreset.subMode === "validate" || appliedPreset.subMode === "summarize") {
       setSubMode(appliedPreset.subMode);
+      if (appliedPreset.subMode === "summarize") setPreviewMode("output");
     }
     if (Array.isArray(appliedPreset.rules)) {
-      setRules(appliedPreset.rules as ValidationRule[]);
+      const nextRules = appliedPreset.rules as ValidationRule[];
+      setRules(nextRules);
+      if (nextRules.length > 0) setPreviewMode("output");
     }
     if (
       appliedPreset.exportMode === "invalid_only" ||
@@ -138,12 +142,14 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
     setResult(null);
   }, [file?.path]);
 
-  // Auto-run validation preview when rules change
+  // Auto-run validation preview when rules or exportMode change (cancellation-guarded)
   useEffect(() => {
     if (subMode !== "validate" || !file || rules.length === 0 || !isTauriRuntime()) {
       setValPreview(null);
+      setValLoading(false);
       return;
     }
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       setValLoading(true);
       previewValidate({
@@ -151,21 +157,35 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
         displayName: file.preview.inspection.fileName,
         inputOptions: file.options,
         rules,
+        exportMode,
         limit: 100,
       })
-        .then(setValPreview)
-        .catch((err) => onNotify(String(err), true))
-        .finally(() => setValLoading(false));
+        .then((res) => {
+          if (cancelled) return;
+          setValPreview(res);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          onNotify(String(err), true);
+        })
+        .finally(() => {
+          if (!cancelled) setValLoading(false);
+        });
     }, 240);
-    return () => window.clearTimeout(timer);
-  }, [subMode, file, rules, onNotify]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [subMode, file, rules, exportMode, onNotify]);
 
-  // Auto-run summarize preview when config changes
+  // Auto-run summarize preview when config changes (cancellation-guarded)
   useEffect(() => {
     if (subMode !== "summarize" || !file || !effGroupCol || !isTauriRuntime()) {
       setSumPreview(null);
+      setSumLoading(false);
       return;
     }
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       setSumLoading(true);
       previewSummarize({
@@ -194,11 +214,22 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
           },
         },
       })
-        .then(setSumPreview)
-        .catch((err) => onNotify(String(err), true))
-        .finally(() => setSumLoading(false));
+        .then((res) => {
+          if (cancelled) return;
+          setSumPreview(res);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          onNotify(String(err), true);
+        })
+        .finally(() => {
+          if (!cancelled) setSumLoading(false);
+        });
     }, 240);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     subMode,
     file,
@@ -214,26 +245,37 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
   ]);
 
   const addRule = (kind: ValidationRuleKind, col?: string) => {
-    setRules((prev) => [
-      ...prev,
-      { columnName: col ?? (kind.type === "cn_id_card" ? idCol : firstCol), kind },
-    ]);
+    setRules((prev) => {
+      if (prev.length === 0) setPreviewMode("output");
+      return [
+        ...prev,
+        { columnName: col ?? (kind.type === "cn_id_card" ? idCol : firstCol), kind },
+      ];
+    });
   };
 
-  const previewTableData = useMemo(() => {
+  const outputPreviewTable = useMemo(() => {
     if (subMode === "validate" && valPreview) {
-      const cols: ColumnMeta[] = valPreview.headers.map((name, index) => ({
+      const cols: ColumnMeta[] = valPreview.exportHeaders.map((name, index) => ({
         index,
         name,
-        inferredType: "text",
-        nonEmptyCount: valPreview.invalidSampleRows.length,
+        inferredType:
+          columns.find((c) => c.name === name)?.inferredType ?? "text",
+        nonEmptyCount: valPreview.exportRows.length,
         sampleValues: [],
       }));
+      const emptyText =
+        exportMode === "invalid_only" && valPreview.invalidRows === 0
+          ? "全部数据均通过校验，无异常记录"
+          : exportMode === "valid_only" && valPreview.validRows === 0
+            ? "无通过校验的合规记录"
+            : "暂无可预览的输出数据行";
       return {
         columns: cols,
-        rows: valPreview.invalidSampleRows,
-        totalRows: valPreview.invalidRows,
-        truncated: valPreview.invalidRows > valPreview.invalidSampleRows.length,
+        rows: valPreview.exportRows,
+        totalRows: valPreview.exportTotalRows,
+        truncated: valPreview.exportTotalRows > valPreview.exportRows.length,
+        emptyText,
       };
     }
     if (subMode === "summarize" && sumPreview) {
@@ -249,16 +291,11 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
         rows: sumPreview.rows,
         totalRows: sumPreview.rows.length,
         truncated: false,
+        emptyText: "暂无分组汇总结果",
       };
     }
-    if (!file) return null;
-    return {
-      columns: file.preview.columns,
-      rows: file.preview.rows,
-      totalRows: file.preview.inspection.totalRows,
-      truncated: file.preview.truncated,
-    };
-  }, [subMode, valPreview, sumPreview, file]);
+    return null;
+  }, [subMode, valPreview, sumPreview, columns, exportMode]);
 
   if (!file) {
     return (
@@ -364,6 +401,8 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
         inspection={file.preview.inspection}
         options={file.options}
         loading={loading}
+        rawRows={file.preview.rawRows}
+        rawRowCount={file.preview.rawRowCount}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
         onClearFile={onClearFile}
@@ -377,6 +416,7 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
             onClick={() => {
               setSubMode("validate");
               setOutputName("校验异常清单");
+              if (rules.length === 0) setPreviewMode("source");
             }}
             className={`inline-flex items-center gap-1.5 h-7 px-3 rounded-md text-[12.5px] font-medium transition-all cursor-pointer ${
               subMode === "validate"
@@ -392,6 +432,7 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
             onClick={() => {
               setSubMode("summarize");
               setOutputName("分组汇总统计");
+              setPreviewMode("output");
             }}
             className={`inline-flex items-center gap-1.5 h-7 px-3 rounded-md text-[12.5px] font-medium transition-all cursor-pointer ${
               subMode === "summarize"
@@ -458,18 +499,100 @@ export const ValidateWorkspace: React.FC<ValidateWorkspaceProps> = ({
             mobileTab === "preview" ? "flex flex-col" : "hidden lg:flex lg:flex-col"
           }`}
         >
-          {(valLoading || sumLoading) && (
-            <div className="px-3 py-1 bg-[var(--accent-soft)]/50 text-[11.5px] text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5 shrink-0">
-              <RefreshCw className="w-3 h-3 animate-spin" />
-              <span>正在实时计算…</span>
-            </div>
-          )}
-          {previewTableData && (
+          <OutputPreviewBanner
+            tabs={[
+              {
+                id: "output",
+                label: "即将输出预览",
+                badge:
+                  subMode === "validate"
+                    ? valPreview?.exportTotalRows
+                    : sumPreview?.rows.length,
+              },
+              {
+                id: "source",
+                label: "源表数据",
+                badge: file.preview.inspection.totalRows,
+              },
+            ]}
+            activeTab={previewMode}
+            onSelectTab={(id) => setPreviewMode(id as "output" | "source")}
+            loading={
+              previewMode === "output" &&
+              (subMode === "validate" ? valLoading : sumLoading)
+            }
+            outputFileName={
+              previewMode === "output"
+                ? subMode === "validate"
+                  ? `${outputName.trim() || "校验结果"}.${outputFormat}`
+                  : `${outputName.trim() || "分组汇总结果"}.${outputFormat}`
+                : null
+            }
+            summaryText={
+              previewMode === "output"
+                ? subMode === "validate"
+                  ? valPreview
+                    ? `${
+                        exportMode === "invalid_only"
+                          ? "仅导出异常行"
+                          : exportMode === "valid_only"
+                            ? "仅导出合规行"
+                            : "导出全量（附状态与错误原因）"
+                      } · 将写入 ${valPreview.exportTotalRows.toLocaleString()} 行（原表 ${valPreview.totalRows.toLocaleString()} 行：通过 ${valPreview.validRows.toLocaleString()} · 异常 ${valPreview.invalidRows.toLocaleString()}）`
+                    : "尚未添加校验规则，请先在右侧添加规则"
+                  : sumPreview
+                    ? `共 ${sumPreview.groupCount.toLocaleString()} 个分组 · 将输出 ${sumPreview.rows.length.toLocaleString()} 行${addTotalRow ? "（含合计行）" : ""}`
+                    : null
+                : null
+            }
+            badges={previewMode === "output" ? [`.${outputFormat}`] : undefined}
+          />
+          {previewMode === "output" ? (
+            outputPreviewTable ? (
+              <DataPreviewTable
+                columns={outputPreviewTable.columns}
+                rows={outputPreviewTable.rows}
+                totalRows={outputPreviewTable.totalRows}
+                truncated={outputPreviewTable.truncated}
+                emptyText={outputPreviewTable.emptyText}
+              />
+            ) : (
+              <DataPreviewTable
+                columns={[]}
+                rows={[]}
+                totalRows={0}
+                truncated={false}
+                emptyText={
+                  subMode === "validate"
+                    ? rules.length === 0
+                      ? "请先在右侧添加至少一条校验规则，即可实时预览即将导出的结果"
+                      : !isTauriRuntime()
+                        ? "请在桌面端或本地服务环境中实时预览校验输出"
+                        : "正在计算校验输出预览…"
+                    : !isTauriRuntime()
+                      ? "请在桌面端或本地服务环境中实时预览汇总结果"
+                      : "正在计算分组汇总预览…"
+                }
+              />
+            )
+          ) : (
             <DataPreviewTable
-              columns={previewTableData.columns}
-              rows={previewTableData.rows}
-              totalRows={previewTableData.totalRows}
-              truncated={previewTableData.truncated}
+              columns={file.preview.columns}
+              rows={file.preview.rows}
+              totalRows={file.preview.inspection.totalRows}
+              truncated={file.preview.truncated}
+              onSetHeaderRow={(idx) =>
+                onChangeInputOptions({
+                  hasHeader: true,
+                  headerRowIndex:
+                    file.preview.inspection.headerRowIndex +
+                    (file.preview.inspection.hasHeader
+                      ? file.preview.inspection.headerRowCount
+                      : 0) +
+                    idx,
+                  headerRowCount: 1,
+                })
+              }
             />
           )}
         </div>

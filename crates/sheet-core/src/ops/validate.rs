@@ -77,6 +77,10 @@ pub struct ValidatePreviewResult {
     pub invalid_rows: usize,
     pub headers: Vec<String>,
     pub invalid_sample_rows: Vec<Vec<String>>,
+    pub export_mode: ValidationExportMode,
+    pub export_headers: Vec<String>,
+    pub export_rows: Vec<Vec<String>>,
+    pub export_total_rows: usize,
 }
 
 /// Strict 18-digit Chinese Mainland Resident ID validation (format + valid birth date + ISO 7064 checksum).
@@ -234,26 +238,80 @@ pub fn preview_validate<R: Read + Seek>(
     file_name: &str,
     input_opts: &InputOptions,
     rules: &[ValidationRule],
+    export_mode: ValidationExportMode,
     limit: usize,
 ) -> CoreResult<ValidatePreviewResult> {
     let table = read_table_source(reader, file_name, input_opts, None)?;
-    let (mut headers, evaluated) = run_validation(table, rules, None)?;
+    let (base_headers, evaluated) = run_validation(table, rules, None)?;
     let total_rows = evaluated.len();
     let mut valid_rows = 0usize;
     let mut invalid_rows = 0usize;
     let mut sample = Vec::new();
 
-    headers.push("错误原因".to_string());
-    let cap = limit.max(1);
+    let mut invalid_headers = base_headers.clone();
+    invalid_headers.push("错误原因".to_string());
 
-    for (mut row, errs) in evaluated {
-        if errs.is_empty() {
+    let mut export_headers = base_headers;
+    match export_mode {
+        ValidationExportMode::InvalidOnly => {
+            export_headers.push("错误原因".to_string());
+        }
+        ValidationExportMode::ValidOnly => {}
+        ValidationExportMode::AllWithStatus => {
+            export_headers.push("校验状态".to_string());
+            export_headers.push("错误原因".to_string());
+        }
+    }
+
+    let cap = limit.max(1);
+    let mut export_rows = Vec::new();
+    let mut export_total_rows = 0usize;
+
+    for (row, errs) in evaluated {
+        let is_valid = errs.is_empty();
+        if is_valid {
             valid_rows += 1;
         } else {
             invalid_rows += 1;
             if sample.len() < cap {
-                row.push(errs.join("；"));
-                sample.push(row);
+                let mut inv = row.clone();
+                inv.push(errs.join("；"));
+                sample.push(inv);
+            }
+        }
+
+        match export_mode {
+            ValidationExportMode::InvalidOnly => {
+                if !is_valid {
+                    export_total_rows += 1;
+                    if export_rows.len() < cap {
+                        let mut out = row;
+                        out.push(errs.join("；"));
+                        export_rows.push(out);
+                    }
+                }
+            }
+            ValidationExportMode::ValidOnly => {
+                if is_valid {
+                    export_total_rows += 1;
+                    if export_rows.len() < cap {
+                        export_rows.push(row);
+                    }
+                }
+            }
+            ValidationExportMode::AllWithStatus => {
+                export_total_rows += 1;
+                if export_rows.len() < cap {
+                    let mut out = row;
+                    if is_valid {
+                        out.push("通过".to_string());
+                        out.push(String::new());
+                    } else {
+                        out.push("异常".to_string());
+                        out.push(errs.join("；"));
+                    }
+                    export_rows.push(out);
+                }
             }
         }
     }
@@ -262,8 +320,12 @@ pub fn preview_validate<R: Read + Seek>(
         total_rows,
         valid_rows,
         invalid_rows,
-        headers,
+        headers: invalid_headers,
         invalid_sample_rows: sample,
+        export_mode,
+        export_headers,
+        export_rows,
+        export_total_rows,
     })
 }
 
@@ -742,5 +804,59 @@ mod tests {
         assert_eq!(res.rows[0], vec!["一组", "1", "2", "2"]);
         assert_eq!(res.rows[1], vec!["二组", "1", "0", "0"]);
         assert_eq!(res.rows[2], vec!["合计", "2", "2", "2"]);
+    }
+
+    #[test]
+    fn previews_validate_for_all_three_export_modes() {
+        let csv_data = "姓名,手机号\n张三,13800138000\n李四,12345\n王五,13900139000\n";
+        let rules = vec![ValidationRule {
+            column_name: "手机号".into(),
+            kind: ValidationRuleKind::CnPhone,
+        }];
+
+        let inv = preview_validate(
+            Cursor::new(csv_data.as_bytes()),
+            "users.csv",
+            &InputOptions::default(),
+            &rules,
+            ValidationExportMode::InvalidOnly,
+            20,
+        )
+        .unwrap();
+        assert_eq!(inv.total_rows, 3);
+        assert_eq!(inv.valid_rows, 2);
+        assert_eq!(inv.invalid_rows, 1);
+        assert_eq!(inv.export_mode, ValidationExportMode::InvalidOnly);
+        assert_eq!(inv.export_headers, vec!["姓名", "手机号", "错误原因"]);
+        assert_eq!(inv.export_total_rows, 1);
+        assert_eq!(inv.export_rows[0][0], "李四");
+
+        let valid = preview_validate(
+            Cursor::new(csv_data.as_bytes()),
+            "users.csv",
+            &InputOptions::default(),
+            &rules,
+            ValidationExportMode::ValidOnly,
+            20,
+        )
+        .unwrap();
+        assert_eq!(valid.export_headers, vec!["姓名", "手机号"]);
+        assert_eq!(valid.export_total_rows, 2);
+        assert_eq!(valid.export_rows.len(), 2);
+        assert_eq!(valid.invalid_sample_rows.len(), 1);
+
+        let all = preview_validate(
+            Cursor::new(csv_data.as_bytes()),
+            "users.csv",
+            &InputOptions::default(),
+            &rules,
+            ValidationExportMode::AllWithStatus,
+            20,
+        )
+        .unwrap();
+        assert_eq!(all.export_headers, vec!["姓名", "手机号", "校验状态", "错误原因"]);
+        assert_eq!(all.export_total_rows, 3);
+        assert_eq!(all.export_rows[0][2], "通过");
+        assert_eq!(all.export_rows[1][2], "异常");
     }
 }

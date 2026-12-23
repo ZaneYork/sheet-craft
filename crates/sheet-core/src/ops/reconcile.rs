@@ -85,10 +85,50 @@ pub struct ReconcileSummary {
     pub only_main_count: usize,
     pub only_secondary_count: usize,
     pub diff_count: usize,
+    #[serde(default)]
+    pub output_file_name: String,
+    #[serde(default)]
+    pub output_sheets: Vec<String>,
+    #[serde(default)]
+    pub summary_rows: Vec<Vec<String>>,
     pub matched_preview: ReconcilePreviewTable,
     pub only_main_preview: ReconcilePreviewTable,
     pub only_secondary_preview: ReconcilePreviewTable,
     pub diff_preview: ReconcilePreviewTable,
+}
+
+fn build_reconcile_summary_rows(comp: &ComputedReconcile) -> Vec<Vec<String>> {
+    vec![
+        vec!["主表有效行数".into(), comp.main_rows.to_string()],
+        vec!["副表有效行数".into(), comp.secondary_rows.to_string()],
+        vec!["已匹配行数".into(), comp.matched_count.to_string()],
+        vec![
+            "仅主表存在（未匹配）".into(),
+            comp.only_main_rows.len().to_string(),
+        ],
+        vec![
+            "仅副表存在（多余记录）".into(),
+            comp.only_secondary_rows.len().to_string(),
+        ],
+        vec!["金额/数值差异异常".into(), comp.diff_rows.len().to_string()],
+    ]
+}
+
+fn build_reconcile_output_sheets(config: &ReconcileConfig) -> Vec<String> {
+    let mut names = vec!["核对总览".to_string()];
+    if config.include_matched_sheet {
+        names.push("关联核对结果".to_string());
+    }
+    if config.include_diff_sheet && config.amount_compare.is_some() {
+        names.push("金额差异异常".to_string());
+    }
+    if config.include_only_main_sheet {
+        names.push("仅主表存在".to_string());
+    }
+    if config.include_only_secondary_sheet {
+        names.push("仅副表存在".to_string());
+    }
+    names
 }
 
 struct ComputedReconcile {
@@ -389,6 +429,10 @@ pub fn preview_reconcile<R1: Read + Seek, R2: Read + Seek>(
     let comp = compute_reconcile(main_table, sec_table, config, None)?;
     let cap = limit.max(1);
 
+    let output_file_name = format!("{}.xlsx", sanitize_filename(&config.output_name));
+    let output_sheets = build_reconcile_output_sheets(config);
+    let summary_rows = build_reconcile_summary_rows(&comp);
+
     Ok(ReconcileSummary {
         main_rows: comp.main_rows,
         secondary_rows: comp.secondary_rows,
@@ -396,6 +440,9 @@ pub fn preview_reconcile<R1: Read + Seek, R2: Read + Seek>(
         only_main_count: comp.only_main_rows.len(),
         only_secondary_count: comp.only_secondary_rows.len(),
         diff_count: comp.diff_rows.len(),
+        output_file_name,
+        output_sheets,
+        summary_rows,
         matched_preview: ReconcilePreviewTable {
             total_rows: comp.matched_rows.len(),
             headers: comp.matched_headers,
@@ -463,14 +510,7 @@ where
 
     let mut sheets: Vec<(String, Vec<String>, Vec<Vec<String>>)> = Vec::new();
     // Always add a crisp overview summary sheet first
-    let summary_rows = vec![
-        vec!["主表有效行数".into(), comp.main_rows.to_string()],
-        vec!["副表有效行数".into(), comp.secondary_rows.to_string()],
-        vec!["已匹配行数".into(), comp.matched_count.to_string()],
-        vec!["仅主表存在（未匹配）".into(), comp.only_main_rows.len().to_string()],
-        vec!["仅副表存在（多余记录）".into(), comp.only_secondary_rows.len().to_string()],
-        vec!["金额/数值差异异常".into(), comp.diff_rows.len().to_string()],
-    ];
+    let summary_rows = build_reconcile_summary_rows(&comp);
     sheets.push(("核对总览".to_string(), vec!["统计项".into(), "数量".into()], summary_rows));
 
     if config.include_matched_sheet {
@@ -584,5 +624,82 @@ mod tests {
         .unwrap();
         assert!(Path::new(&res.output_path).exists());
         assert_eq!(res.group_count, 5);
+        assert_eq!(summary.output_file_name, "对账报告.xlsx");
+        assert_eq!(
+            summary.output_sheets,
+            vec!["核对总览", "关联核对结果", "金额差异异常", "仅主表存在", "仅副表存在"]
+        );
+        assert_eq!(summary.summary_rows.len(), 6);
+    }
+
+    #[test]
+    fn reconciles_multi_sheet_main_and_secondary() {
+        use rust_xlsxwriter::Workbook;
+
+        let mut main_wb = Workbook::new();
+        for (sheet, id, name) in [("一月", "U1", "张三"), ("二月", "U2", "李四")] {
+            let ws = main_wb.add_worksheet();
+            ws.set_name(sheet).unwrap();
+            ws.write_string(0, 0, "编号").unwrap();
+            ws.write_string(0, 1, "姓名").unwrap();
+            ws.write_string(1, 0, id).unwrap();
+            ws.write_string(1, 1, name).unwrap();
+        }
+        let main_bytes = main_wb.save_to_buffer().unwrap();
+
+        let mut sec_wb = Workbook::new();
+        for (sheet, id) in [("A", "U1"), ("B", "U3")] {
+            let ws = sec_wb.add_worksheet();
+            ws.set_name(sheet).unwrap();
+            ws.write_string(0, 0, "编号").unwrap();
+            ws.write_string(1, 0, id).unwrap();
+        }
+        let sec_bytes = sec_wb.save_to_buffer().unwrap();
+
+        let cfg = ReconcileConfig {
+            main_key_columns: vec!["编号".into()],
+            secondary_key_columns: vec!["编号".into()],
+            trim_keys: true,
+            ignore_case: true,
+            main_filter: None,
+            secondary_filter: None,
+            append_columns: vec![],
+            add_status_column: true,
+            amount_compare: None,
+            include_matched_sheet: true,
+            include_only_main_sheet: true,
+            include_only_secondary_sheet: true,
+            include_diff_sheet: true,
+            output_name: "多表核对".into(),
+            excel_style: ExcelStyleOptions::default(),
+        };
+
+        let summary = preview_reconcile(
+            Cursor::new(main_bytes),
+            "main.xlsx",
+            &InputOptions {
+                selected_sheets: Some(vec!["一月".into(), "二月".into()]),
+                ..InputOptions::default()
+            },
+            Cursor::new(sec_bytes),
+            "sec.xlsx",
+            &InputOptions {
+                selected_sheets: Some(vec!["A".into(), "B".into()]),
+                ..InputOptions::default()
+            },
+            &cfg,
+            50,
+        )
+        .unwrap();
+
+        assert_eq!(summary.main_rows, 2);
+        assert_eq!(summary.secondary_rows, 2);
+        assert_eq!(summary.matched_count, 1);
+        assert_eq!(summary.only_main_count, 1);
+        assert_eq!(summary.only_secondary_count, 1);
+        assert_eq!(
+            summary.output_sheets,
+            vec!["核对总览", "关联核对结果", "仅主表存在", "仅副表存在"]
+        );
     }
 }

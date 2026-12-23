@@ -8,10 +8,40 @@
 //! ```
 //! 解析结果：表头 = 分组行 + 叶子行，列名拍平为 `订单信息/订单号` 这类形式。
 
-use crate::model::InputOptions;
+use std::collections::{HashMap, HashSet};
+
+use crate::model::{InputOptions, TableData};
 
 /// 自动识别时最多把多少行当作表头（分组层级上限）
 pub const MAX_HEADER_ROWS: usize = 3;
+
+/// 自动表头识别向后扫描的最大行数（跳过报表标题、元信息行等）
+pub const AUTO_SCAN_ROWS: usize = 15;
+
+/// 提供给前端“点选表头行”的原始前导预览行数
+pub const RAW_PREVIEW_ROWS: usize = 15;
+
+const METADATA_PREFIXES: &[&str] = &[
+    "制表人",
+    "制表日期",
+    "导出日期",
+    "导出时间",
+    "打印日期",
+    "打印时间",
+    "统计周期",
+    "统计时间",
+    "统计日期",
+    "报告日期",
+    "数据截至",
+    "截止日期",
+    "填表人",
+    "审核人",
+    "复核人",
+    "编制人",
+    "生成时间",
+    "查询条件",
+    "筛选条件",
+];
 
 /// 表头区块：从第 `start` 行开始，连续 `count` 行属于表头（`count == 0` 表示无表头）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,20 +72,82 @@ fn distinct_non_empty(row: &[String]) -> usize {
     seen.len()
 }
 
+fn is_kv_metadata_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((k, v)) = trimmed.split_once('：').or_else(|| trimmed.split_once(':')) {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            return false;
+        }
+        // 避免把 URL 或纯数字时间（如 12:30）误判为键值元信息
+        if key.eq_ignore_ascii_case("http")
+            || key.eq_ignore_ascii_case("https")
+            || key.chars().all(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        return true;
+    }
+    METADATA_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// 判断一行是否像中文报表的元信息行（如 `制表人：张三 | 导出日期: 2026-01-01 | 单位：元`）
+pub fn looks_like_metadata_row(row: &[String]) -> bool {
+    let mut non_empty = 0usize;
+    let mut meta_count = 0usize;
+    for cell in row {
+        let trimmed = cell.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if is_kv_metadata_cell(trimmed) {
+            meta_count += 1;
+        }
+    }
+    non_empty > 0 && meta_count == non_empty
+}
+
 /// 叶子表头行的判定门槛：列名基本铺满整行（约 2/3 以上）
 fn leaf_threshold(width: usize) -> usize {
     ((width * 2 + 2) / 3).max(2)
 }
 
 /// 自动识别：先找到“真正的表头行”（列名基本铺满），再向上收集分组行，
-/// 明显的整行合并标题 / 空白占位行不并入表头。
+/// 明显的整行合并标题 / 空白占位行 / 报表元信息行不并入表头。
 fn auto_layout(rows: &[Vec<String>], width: usize, base: usize) -> HeaderLayout {
     let base = base.min(rows.len());
-    let threshold = leaf_threshold(width);
-    let scan_end = (base + MAX_HEADER_ROWS + 2).min(rows.len());
+    let scan_end = (base + AUTO_SCAN_ROWS).min(rows.len());
+
+    // 基于前导扫描窗口计算有效列宽，避免表格深处偶发的宽行抬高门槛
+    let scanned_width = rows[base..scan_end]
+        .iter()
+        .map(|row| {
+            row.iter()
+                .rposition(|c| !c.trim().is_empty())
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+    let effective_width = if scanned_width > 0 {
+        scanned_width
+    } else {
+        width
+    };
+    let threshold = leaf_threshold(effective_width);
 
     let mut leaf = None;
     for (idx, row) in rows.iter().enumerate().take(scan_end).skip(base) {
+        if looks_like_metadata_row(row) {
+            continue;
+        }
         if distinct_non_empty(row) >= threshold {
             leaf = Some(idx);
             break;
@@ -63,8 +155,19 @@ fn auto_layout(rows: &[Vec<String>], width: usize, base: usize) -> HeaderLayout 
     }
 
     let Some(leaf) = leaf else {
-        // 找不到铺满的表头行（如单列表格）：退化为单行表头
-        return HeaderLayout { start: base, count: 1 };
+        // 找不到铺满的表头行（如单列表格）：退化为 base 起首个非空行
+        let first_non_empty = rows
+            .iter()
+            .enumerate()
+            .take(scan_end)
+            .skip(base)
+            .find(|(_, row)| row.iter().any(|c| !c.trim().is_empty()))
+            .map(|(idx, _)| idx)
+            .unwrap_or(base);
+        return HeaderLayout {
+            start: first_non_empty,
+            count: 1,
+        };
     };
 
     if leaf == base {
@@ -76,8 +179,8 @@ fn auto_layout(rows: &[Vec<String>], width: usize, base: usize) -> HeaderLayout 
     let mut idx = leaf;
     while idx > base && upper < MAX_HEADER_ROWS - 1 {
         idx -= 1;
-        if distinct_non_empty(&rows[idx]) <= 1 {
-            // 整行合并的大标题 / 空白行，不并入表头
+        if distinct_non_empty(&rows[idx]) <= 1 || looks_like_metadata_row(&rows[idx]) {
+            // 整行合并的大标题 / 空白行 / 报表元信息行，不并入表头
             break;
         }
         start = idx;
@@ -87,6 +190,30 @@ fn auto_layout(rows: &[Vec<String>], width: usize, base: usize) -> HeaderLayout 
     HeaderLayout {
         start,
         count: leaf - start + 1,
+    }
+}
+
+/// 生成面向用户的表头自动识别提示语
+pub fn format_header_notice(
+    auto_detected: bool,
+    base: usize,
+    layout: HeaderLayout,
+) -> Option<String> {
+    if !auto_detected {
+        return None;
+    }
+    let skipped = layout.start.saturating_sub(base);
+    if skipped > 0 && layout.count > 1 {
+        Some(format!(
+            "已自动跳过前 {skipped} 行，识别为 {} 级表头",
+            layout.count
+        ))
+    } else if skipped > 0 {
+        Some(format!("已自动跳过前 {skipped} 行标题"))
+    } else if layout.count > 1 {
+        Some(format!("已自动识别为 {} 级表头", layout.count))
+    } else {
+        None
     }
 }
 
@@ -124,6 +251,61 @@ pub fn resolve_header_layout(
     }
 }
 
+/// 清洗单个表头单元格：去除首尾空白（含全角空格），将内嵌换行/制表符规范化
+/// （前后均为 ASCII 字母或数字时用单个空格连接，否则直接拼接），并折叠连续空格。
+pub fn clean_header_cell(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{3000}');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '\r' | '\n' | '\t') {
+            let prev = out.chars().last();
+            while i < chars.len()
+                && (matches!(chars[i], '\r' | '\n' | '\t')
+                    || chars[i] == ' '
+                    || chars[i] == '\u{3000}')
+            {
+                i += 1;
+            }
+            let next = chars.get(i).copied();
+            if let (Some(p), Some(n)) = (prev, next) {
+                if p.is_ascii_alphanumeric() && n.is_ascii_alphanumeric() {
+                    if !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ch == ' ' || ch == '\u{3000}' {
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\u{3000}') {
+                i += 1;
+            }
+            // 若紧接着换行/制表符，交给换行分支统一决定是否保留空格
+            if i < chars.len() && matches!(chars[i], '\r' | '\n' | '\t') {
+                continue;
+            }
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out.trim_matches(' ').to_string()
+}
+
 /// 把多行表头拍平成单行列名：上层分组名（合并单元格留空处自动向右沿用）+ 叶子列名。
 pub fn build_headers(header_rows: &[Vec<String>], width: usize) -> Vec<String> {
     let width = width
@@ -143,14 +325,17 @@ pub fn build_headers(header_rows: &[Vec<String>], width: usize) -> Vec<String> {
             let mut carry = String::new();
             let mut out = Vec::with_capacity(width);
             for col in 0..width {
-                let value = row.get(col).map(|s| s.trim()).unwrap_or("");
+                let value = row
+                    .get(col)
+                    .map(|s| clean_header_cell(s))
+                    .unwrap_or_default();
                 if !value.is_empty() {
-                    carry = value.to_string();
+                    carry = value.clone();
                 }
                 out.push(if value.is_empty() {
                     carry.clone()
                 } else {
-                    value.to_string()
+                    value
                 });
             }
             out
@@ -159,7 +344,10 @@ pub fn build_headers(header_rows: &[Vec<String>], width: usize) -> Vec<String> {
 
     let mut names: Vec<String> = Vec::with_capacity(width);
     for col in 0..width {
-        let leaf_value = leaf.get(col).map(|s| s.trim()).unwrap_or("");
+        let leaf_value = leaf
+            .get(col)
+            .map(|s| clean_header_cell(s))
+            .unwrap_or_default();
         let mut parts: Vec<String> = Vec::new();
         for row in &filled_upper {
             let value = row.get(col).map(|s| s.as_str()).unwrap_or("");
@@ -171,8 +359,8 @@ pub fn build_headers(header_rows: &[Vec<String>], width: usize) -> Vec<String> {
             }
             parts.push(value.to_string());
         }
-        if !leaf_value.is_empty() && !parts.iter().any(|p| p == leaf_value) {
-            parts.push(leaf_value.to_string());
+        if !leaf_value.is_empty() && !parts.iter().any(|p| p == &leaf_value) {
+            parts.push(leaf_value);
         }
         if parts.is_empty() {
             names.push(format!("列_{}", col + 1));
@@ -182,6 +370,76 @@ pub fn build_headers(header_rows: &[Vec<String>], width: usize) -> Vec<String> {
     }
 
     dedupe_headers(names)
+}
+
+/// 将多张表按列名并集对齐合并成一张表。
+pub fn union_tables(mut tables: Vec<TableData>, include_sheet_col: bool) -> TableData {
+    if tables.is_empty() {
+        return TableData {
+            headers: Vec::new(),
+            rows: Vec::new(),
+            sheet_name: None,
+        };
+    }
+    if tables.len() == 1 && !include_sheet_col {
+        return tables.pop().expect("len checked");
+    }
+
+    let mut union_headers: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for table in &tables {
+        for h in &table.headers {
+            if seen.insert(h.clone()) {
+                union_headers.push(h.clone());
+            }
+        }
+    }
+
+    let prepend_sheet_col = include_sheet_col && !seen.contains("来源工作表");
+    let mut headers = Vec::with_capacity(union_headers.len() + usize::from(prepend_sheet_col));
+    if prepend_sheet_col {
+        headers.push("来源工作表".to_string());
+    }
+    headers.extend(union_headers.iter().cloned());
+
+    let total_rows: usize = tables.iter().map(|t| t.rows.len()).sum();
+    let mut rows = Vec::with_capacity(total_rows);
+
+    for table in tables {
+        let sheet_label = table.sheet_name.unwrap_or_default();
+        let pos_map: HashMap<&str, usize> = table
+            .headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.as_str(), i))
+            .collect();
+        let col_indices: Vec<Option<usize>> = union_headers
+            .iter()
+            .map(|h| pos_map.get(h.as_str()).copied())
+            .collect();
+
+        for row in table.rows {
+            let mut out = Vec::with_capacity(headers.len());
+            if prepend_sheet_col {
+                out.push(sheet_label.clone());
+            }
+            for idx_opt in &col_indices {
+                out.push(
+                    idx_opt
+                        .and_then(|i| row.get(i))
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+            }
+            rows.push(out);
+        }
+    }
+
+    TableData {
+        headers,
+        rows,
+        sheet_name: None,
+    }
 }
 
 /// 列名去重：重复列名会让按列名对齐时串列，重复项追加 `_2`、`_3`…
@@ -291,5 +549,88 @@ mod tests {
     fn dedupes_repeated_column_names() {
         let headers = build_headers(&[vec!["金额".into(), "金额".into(), "".into()]], 3);
         assert_eq!(headers, vec!["金额", "金额_2", "列_3"]);
+    }
+
+    #[test]
+    fn skips_four_plus_preamble_and_metadata_rows() {
+        let data = rows(&[
+            &["2026 年度财务报表", "", "", ""],
+            &["", "", "", ""],
+            &["制表人：张三", "导出日期: 2026-06-01", "统计周期：2026Q1", "单位：元"],
+            &["打印时间：2026-06-02 10:00", "", "", ""],
+            &["订单号", "客户", "金额", "状态"],
+            &["SO001", "Acme", "1200", "已支付"],
+        ]);
+        let auto = InputOptions::default();
+        assert_eq!(auto.header_row_count, 0);
+        let layout = resolve_header_layout(&data, 4, &auto, true);
+        assert_eq!(layout.start, 4);
+        assert_eq!(layout.count, 1);
+        assert_eq!(
+            format_header_notice(true, 0, layout).as_deref(),
+            Some("已自动跳过前 4 行标题")
+        );
+    }
+
+    #[test]
+    fn stops_before_metadata_row_when_collecting_multi_level_headers() {
+        let data = rows(&[
+            &["制表人：李四", "导出日期：2026-05-01", "单位：元", ""],
+            &["订单信息", "", "客户信息", ""],
+            &["订单号", "金额", "姓名", "电话"],
+            &["SO001", "500", "张三", "138"],
+        ]);
+        let layout = resolve_header_layout(&data, 4, &InputOptions::default(), true);
+        assert_eq!(layout.start, 1);
+        assert_eq!(layout.count, 2);
+        assert_eq!(
+            format_header_notice(true, 0, layout).as_deref(),
+            Some("已自动跳过前 1 行，识别为 2 级表头")
+        );
+    }
+
+    #[test]
+    fn uses_leading_window_width_and_single_column_fallback() {
+        let data = rows(&[
+            &["姓名", "部门", "金额"],
+            &["张三", "研发", "100"],
+        ]);
+        // 即使传入被深处宽行污染的 width = 12，仍应基于前导窗口识别第 0 行
+        let layout = resolve_header_layout(&data, 12, &InputOptions::default(), true);
+        assert_eq!(layout.start, 0);
+        assert_eq!(layout.count, 1);
+
+        let single_col = rows(&[&[""], &["编号"], &["A001"]]);
+        let sc_layout = resolve_header_layout(&single_col, 1, &InputOptions::default(), true);
+        assert_eq!(sc_layout.start, 1);
+        assert_eq!(sc_layout.count, 1);
+    }
+
+    #[test]
+    fn cleans_embedded_newlines_and_spaces_in_headers() {
+        assert_eq!(clean_header_cell("身份证\n号码"), "身份证号码");
+        assert_eq!(clean_header_cell("身份证\r\n号码"), "身份证号码");
+        assert_eq!(clean_header_cell("Order\nID"), "Order ID");
+        assert_eq!(clean_header_cell("Order  \r\n  ID"), "Order ID");
+        assert_eq!(clean_header_cell("\u{3000}金额\t(元)\u{3000}"), "金额(元)");
+        assert_eq!(clean_header_cell("Total   Amount"), "Total Amount");
+    }
+
+    #[test]
+    fn unions_tables_with_and_without_sheet_col() {
+        let t1 = TableData {
+            headers: vec!["姓名".into(), "金额".into()],
+            rows: vec![vec!["张三".into(), "100".into()]],
+            sheet_name: Some("一月".into()),
+        };
+        let t2 = TableData {
+            headers: vec!["金额".into(), "备注".into(), "姓名".into()],
+            rows: vec![vec!["200".into(), "补缴".into(), "李四".into()]],
+            sheet_name: Some("二月".into()),
+        };
+        let combined = union_tables(vec![t1, t2], true);
+        assert_eq!(combined.headers, vec!["来源工作表", "姓名", "金额", "备注"]);
+        assert_eq!(combined.rows[0], vec!["一月", "张三", "100", ""]);
+        assert_eq!(combined.rows[1], vec!["二月", "李四", "200", "补缴"]);
     }
 }

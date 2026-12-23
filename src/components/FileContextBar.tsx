@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   FolderOpen,
   RefreshCw,
+  Sparkles,
   X,
 } from "lucide-react";
 import type {
@@ -12,11 +13,17 @@ import type {
   TextEncoding,
 } from "@/types/sheet";
 import { formatBytes, formatDelimiterLabel } from "@/lib/tauri";
+import { SheetSelectorPopover } from "@/components/SheetSelectorPopover";
+import { HeaderAdjustPopover } from "@/components/HeaderAdjustPopover";
 
 interface FileContextBarProps {
   inspection: FileInspection;
   options: InputOptions;
   loading?: boolean;
+  allowMultiSheet?: boolean;
+  showIncludeSheetCol?: boolean;
+  rawRows?: string[][];
+  rawRowCount?: number;
   onChangeOptions: (patch: Partial<InputOptions>) => void;
   onReplaceFile: () => void;
   onClearFile?: () => void;
@@ -41,6 +48,10 @@ export const FileContextBar: React.FC<FileContextBarProps> = ({
   inspection,
   options,
   loading = false,
+  allowMultiSheet = true,
+  showIncludeSheetCol = true,
+  rawRows,
+  rawRowCount,
   onChangeOptions,
   onReplaceFile,
   onClearFile,
@@ -91,53 +102,47 @@ export const FileContextBar: React.FC<FileContextBarProps> = ({
 
       {/* Row 2 (mobile) / Right (desktop): Horizontally scrollable compact pills */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 lg:pb-0">
-        {/* Excel Sheet Selector */}
-        {inspection.sheets.length > 0 && (
-          <label className="inline-flex items-center gap-1 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[11.5px] shrink-0">
-            <span className="text-[var(--text-muted)]">工作表</span>
-            <select
-              value={inspection.activeSheet ?? ""}
-              onChange={(e) => onChangeOptions({ sheetName: e.target.value })}
-              className="bg-transparent text-[var(--text-primary)] font-medium focus:outline-none cursor-pointer max-w-[130px] sm:max-w-none"
-            >
-              {inspection.sheets.map((s) => (
-                <option key={s.name} value={s.name} className="bg-[var(--bg-surface)]">
-                  {s.name}
-                  {s.rowCount !== null ? ` (${s.rowCount})` : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+        {/* Excel Sheet Selector (single & multi-sheet popover) */}
+        <SheetSelectorPopover
+          sheets={inspection.sheets}
+          activeSheet={inspection.activeSheet}
+          selectedSheets={
+            options.selectedSheets !== undefined
+              ? options.selectedSheets
+              : (inspection.activeSheets ?? null)
+          }
+          includeSheetCol={Boolean(options.includeSheetCol)}
+          allowMultiSelect={allowMultiSheet}
+          showIncludeSheetColOption={showIncludeSheetCol}
+          disabled={loading}
+          onChange={onChangeOptions}
+        />
 
-        {/* Header toggle & row index */}
-        <div className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[11.5px] shrink-0">
-          <button
-            type="button"
-            onClick={() => onChangeOptions({ hasHeader: !options.hasHeader })}
-            className="font-medium text-[var(--text-primary)] hover:text-indigo-500 cursor-pointer"
+        {/* Smart Header & Visual Raw-Row Picker */}
+        <HeaderAdjustPopover
+          options={options}
+          detectedHeaderRow={inspection.headerRowIndex}
+          detectedHeaderCount={inspection.headerRowCount}
+          headerNotice={inspection.headerNotice}
+          rawRows={rawRows}
+          rawRowCount={rawRowCount}
+          isDelimited={isDelimited}
+          detectedEncoding={inspection.detectedEncoding}
+          detectedDelimiter={inspection.detectedDelimiter}
+          disabled={loading}
+          onChange={onChangeOptions}
+        />
+
+        {/* Subtle auto-header notice badge */}
+        {inspection.headerNotice && (
+          <span
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[var(--accent-soft)] text-indigo-600 dark:text-indigo-400 text-[11px] shrink-0 max-w-[180px] sm:max-w-[240px]"
+            title={inspection.headerNotice}
           >
-            {options.hasHeader ? "有表头" : "无表头"}
-          </button>
-          {options.hasHeader && (
-            <>
-              <span className="text-[var(--border-strong)]">|</span>
-              <span className="text-[var(--text-muted)]">第</span>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={options.headerRowIndex + 1}
-                onChange={(e) => {
-                  const v = Math.max(1, Number(e.target.value) || 1);
-                  onChangeOptions({ headerRowIndex: v - 1 });
-                }}
-                className="w-7 bg-transparent text-center tabular-nums font-medium focus:outline-none"
-              />
-              <span className="text-[var(--text-muted)]">行</span>
-            </>
-          )}
-        </div>
+            <Sparkles className="w-3 h-3 shrink-0" />
+            <span className="truncate">{inspection.headerNotice}</span>
+          </span>
+        )}
 
         {/* CSV Encoding */}
         {isDelimited && (

@@ -1,8 +1,8 @@
 use sheet_core::{
     CleanConfig, CleanPreviewResult, CleanStep, InputOptions, ReconcileConfig, ReconcileSummary,
     SummarizeConfig, SummarizePreviewResult, TaskResult, ValidateConfig, ValidatePreviewResult,
-    ValidationRule, execute_clean, execute_reconcile, execute_summarize, execute_validate,
-    preview_clean, preview_reconcile, preview_summarize, preview_validate,
+    ValidationExportMode, ValidationRule, execute_clean, execute_reconcile, execute_summarize,
+    execute_validate, preview_clean, preview_reconcile, preview_summarize, preview_validate,
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -155,13 +155,15 @@ pub async fn preview_validate_cmd(
     display_name: Option<String>,
     input_options: Option<InputOptions>,
     rules: Vec<ValidationRule>,
+    export_mode: Option<ValidationExportMode>,
     limit: Option<usize>,
 ) -> Result<ValidatePreviewResult, String> {
     let opts = input_options.unwrap_or_default();
+    let mode = export_mode.unwrap_or(ValidationExportMode::InvalidOnly);
     let cap = limit.unwrap_or(100);
     tauri::async_runtime::spawn_blocking(move || {
         let (file, name, _) = open_readable_file(&app, &path, display_name.as_deref())?;
-        preview_validate(file, &name, &opts, &rules, cap).map_err(|e| e.to_string())
+        preview_validate(file, &name, &opts, &rules, mode, cap).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("校验预览任务异常：{e}"))?

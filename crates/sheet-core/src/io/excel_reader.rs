@@ -8,6 +8,8 @@ use crate::io::header;
 use crate::io::text_guard::build_column_meta;
 use crate::model::{FileFormat, FileInspection, InputOptions, SheetInfo, TableData, TablePreview};
 
+const RAW_PREVIEW_COLS: usize = 50;
+
 /// Format a calamine cell into a clean human-readable string without losing integer precision.
 pub fn format_cell(cell: &Data) -> String {
     match cell {
@@ -129,23 +131,183 @@ fn extract_excel_preview<RS: Read + Seek>(
         }
     }
 
-    let target_sheet = match &options.sheet_name {
-        Some(name) if sheet_names.iter().any(|s| s == name) => name.clone(),
-        Some(name) => return Err(CoreError::SheetNotFound(name.clone())),
-        None => first_table_like
-            .or(first_non_empty)
-            .unwrap_or_else(|| sheet_names[0].clone()),
+    let chosen_sheets: Vec<String> = match options
+        .selected_sheets
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(sel) => {
+            let matched: Vec<String> = sel
+                .iter()
+                .filter(|name| sheet_names.iter().any(|existing| existing == *name))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "所选工作表在当前文件中不存在".to_string(),
+                ));
+            }
+            matched
+        }
+        None => {
+            let target_sheet = match &options.sheet_name {
+                Some(name) if sheet_names.iter().any(|s| s == name) => name.clone(),
+                Some(name) => return Err(CoreError::SheetNotFound(name.clone())),
+                None => first_table_like
+                    .or(first_non_empty)
+                    .unwrap_or_else(|| sheet_names[0].clone()),
+            };
+            vec![target_sheet]
+        }
     };
 
+    let preview_limit = options.preview_limit.max(1);
+    let lead_needed = (options.header_row_index
+        + header::AUTO_SCAN_ROWS
+        + header::MAX_HEADER_ROWS
+        + 2)
+    .max(header::RAW_PREVIEW_ROWS);
+    let auto_header_detected = options.has_header && options.header_row_count == 0;
+
+    if chosen_sheets.len() >= 2 {
+        let mut tables: Vec<TableData> = Vec::with_capacity(chosen_sheets.len());
+        let mut used_sheets: Vec<String> = Vec::with_capacity(chosen_sheets.len());
+        let mut empty_sheets: Vec<String> = Vec::new();
+        let mut raw_rows: Vec<Vec<String>> = Vec::new();
+        let mut raw_row_count = 0usize;
+        let mut first_layout = header::HeaderLayout {
+            start: options.header_row_index,
+            count: usize::from(options.has_header),
+        };
+
+        for sheet_name in &chosen_sheets {
+            let range = workbook
+                .worksheet_range(sheet_name)
+                .map_err(|e| CoreError::ExcelRead(e.to_string()))?;
+            let (height, width) = range.get_size();
+            if height == 0 || width == 0 {
+                empty_sheets.push(sheet_name.clone());
+                continue;
+            }
+
+            let lead_rows: Vec<Vec<String>> = range
+                .rows()
+                .take(lead_needed.min(height))
+                .map(|row| row.iter().map(format_cell).collect())
+                .collect();
+            let layout = header::resolve_header_layout(&lead_rows, width, options, true);
+            if used_sheets.is_empty() {
+                raw_rows = lead_rows
+                    .iter()
+                    .take(header::RAW_PREVIEW_ROWS)
+                    .map(|row| row.iter().take(RAW_PREVIEW_COLS).cloned().collect())
+                    .collect();
+                raw_row_count = height;
+                first_layout = layout;
+            }
+
+            let first_data_idx = if options.has_header {
+                layout.first_data_row()
+            } else {
+                layout.start
+            };
+
+            let mut sheet_headers: Vec<String> = if options.has_header {
+                let start = layout.start.min(lead_rows.len());
+                let end = (layout.start + layout.count).min(lead_rows.len());
+                header::build_headers(&lead_rows[start..end], width)
+            } else {
+                (0..width).map(|i| format!("列_{}", i + 1)).collect()
+            };
+            if sheet_headers.len() < width {
+                for i in sheet_headers.len()..width {
+                    sheet_headers.push(format!("列_{}", i + 1));
+                }
+            }
+
+            let mut sheet_rows = Vec::with_capacity(height.saturating_sub(first_data_idx));
+            for row in range.rows().skip(first_data_idx) {
+                let mut cells: Vec<String> = row.iter().map(format_cell).collect();
+                if cells.len() < sheet_headers.len() {
+                    cells.resize(sheet_headers.len(), String::new());
+                }
+                sheet_rows.push(cells);
+            }
+
+            used_sheets.push(sheet_name.clone());
+            tables.push(TableData {
+                headers: sheet_headers,
+                rows: sheet_rows,
+                sheet_name: Some(sheet_name.clone()),
+            });
+        }
+
+        if tables.is_empty() {
+            let detail = if empty_sheets.is_empty() {
+                "所选工作表均为空表（没有任何数据），请检查文件内容或工作表选择".to_string()
+            } else {
+                format!(
+                    "工作表「{}」为空表（没有任何数据），请检查文件内容或工作表选择",
+                    empty_sheets.join("」「")
+                )
+            };
+            return Err(CoreError::EmptyData(detail));
+        }
+
+        let combined = header::union_tables(tables, options.include_sheet_col);
+        let total_data_rows = combined.rows.len();
+        let total_cols = combined.headers.len();
+        let headers = combined.headers;
+        let rows: Vec<Vec<String>> = combined.rows.into_iter().take(preview_limit).collect();
+        let columns = build_column_meta(&headers, &rows);
+        let truncated = total_data_rows > rows.len();
+        let header_notice = if used_sheets.len() >= 2 {
+            Some(format!(
+                "已按列名并集对齐合并 {} 个工作表（共 {} 列）",
+                used_sheets.len(),
+                total_cols
+            ))
+        } else {
+            header::format_header_notice(auto_header_detected, options.header_row_index, first_layout)
+        };
+
+        let inspection = FileInspection {
+            file_name: file_name.to_string(),
+            file_size,
+            format,
+            sheets,
+            active_sheet: used_sheets.first().cloned(),
+            active_sheets: used_sheets,
+            detected_encoding: None,
+            detected_delimiter: None,
+            header_delimiter: None,
+            total_rows: total_data_rows,
+            total_cols,
+            has_header: options.has_header,
+            header_row_index: first_layout.start,
+            header_row_count: first_layout.count,
+            auto_header_detected,
+            header_notice,
+        };
+
+        return Ok(TablePreview {
+            inspection,
+            columns,
+            rows,
+            truncated,
+            raw_rows,
+            raw_row_count,
+        });
+    }
+
+    let target_sheet = chosen_sheets.into_iter().next().unwrap();
     let range = workbook
         .worksheet_range(&target_sheet)
         .map_err(|e| CoreError::ExcelRead(e.to_string()))?;
     let (height, width) = range.get_size();
-    let preview_limit = options.preview_limit.max(1);
     let is_empty_sheet = height == 0 || width == 0;
 
-    // Materialize the leading rows to detect single / multi-level headers
-    let lead_needed = options.header_row_index + header::MAX_HEADER_ROWS + 2;
+    // Materialize the leading rows to detect single / multi-level headers and capture raw preview rows
     let lead_rows: Vec<Vec<String>> = if is_empty_sheet {
         Vec::new()
     } else {
@@ -155,6 +317,13 @@ fn extract_excel_preview<RS: Read + Seek>(
             .map(|row| row.iter().map(format_cell).collect())
             .collect()
     };
+
+    let raw_rows: Vec<Vec<String>> = lead_rows
+        .iter()
+        .take(header::RAW_PREVIEW_ROWS)
+        .map(|row| row.iter().take(RAW_PREVIEW_COLS).cloned().collect())
+        .collect();
+    let raw_row_count = height;
 
     let layout = header::resolve_header_layout(&lead_rows, width, options, true);
     let first_data_idx = if options.has_header {
@@ -188,16 +357,35 @@ fn extract_excel_preview<RS: Read + Seek>(
         }
     }
 
+    if options.include_sheet_col && !is_empty_sheet {
+        let combined = header::union_tables(
+            vec![TableData {
+                headers,
+                rows,
+                sheet_name: Some(target_sheet.clone()),
+            }],
+            true,
+        );
+        headers = combined.headers;
+        rows = combined.rows;
+    }
+
     let total_data_rows = height.saturating_sub(first_data_idx);
     let columns = build_column_meta(&headers, &rows);
     let truncated = total_data_rows > rows.len();
+    let header_notice = if is_empty_sheet {
+        None
+    } else {
+        header::format_header_notice(auto_header_detected, options.header_row_index, layout)
+    };
 
     let inspection = FileInspection {
         file_name: file_name.to_string(),
         file_size,
         format,
         sheets,
-        active_sheet: Some(target_sheet),
+        active_sheet: Some(target_sheet.clone()),
+        active_sheets: vec![target_sheet],
         detected_encoding: None,
         detected_delimiter: None,
         header_delimiter: None,
@@ -206,6 +394,8 @@ fn extract_excel_preview<RS: Read + Seek>(
         has_header: options.has_header,
         header_row_index: layout.start,
         header_row_count: layout.count,
+        auto_header_detected,
+        header_notice,
     };
 
     Ok(TablePreview {
@@ -213,6 +403,8 @@ fn extract_excel_preview<RS: Read + Seek>(
         columns,
         rows,
         truncated,
+        raw_rows,
+        raw_row_count,
     })
 }
 
@@ -239,23 +431,65 @@ fn open_sheets<R: Read + Seek>(
     }
 }
 
-/// Read one or multiple sheets from an Excel/ODS workbook stream.
-pub fn read_excel_sheets<R: Read + Seek>(
+/// Bundle returned by `inspect_and_read_excel_sheets` so merge inspection only opens a workbook once.
+pub struct ExcelReadBundle {
+    pub sheets: Vec<SheetInfo>,
+    pub selected_sheets: Vec<String>,
+    pub detected_header_row: usize,
+    pub detected_header_count: usize,
+    pub raw_rows: Vec<Vec<String>>,
+    pub tables: Vec<TableData>,
+}
+
+/// Open an Excel/ODS workbook once to collect sheet metadata, raw leading rows, detected header info,
+/// and read all selected sheets.
+pub fn inspect_and_read_excel_sheets<R: Read + Seek>(
     reader: R,
     format: FileFormat,
     options: &InputOptions,
     selected_sheets: Option<&[String]>,
     all_sheets: bool,
     cancel: Option<&AtomicBool>,
-) -> CoreResult<Vec<TableData>> {
+) -> CoreResult<ExcelReadBundle> {
     let mut workbook = open_sheets(reader, format)?;
     let sheet_names = workbook.sheet_names().to_vec();
     if sheet_names.is_empty() {
         return Err(CoreError::ExcelRead("工作簿中没有找到任何工作表".to_string()));
     }
 
-    // 显式指定优先级：勾选的工作表 > 用户选中的工作表 > 全部 > 自动挑选首个有数据的表
-    let pinned: Option<Vec<String>> = if let Some(sel) = selected_sheets.filter(|s| !s.is_empty()) {
+    let mut sheets = Vec::with_capacity(sheet_names.len());
+    let mut first_non_empty: Option<String> = None;
+    let mut first_table_like: Option<String> = None;
+
+    for name in &sheet_names {
+        if let Ok(range) = workbook.worksheet_range(name) {
+            let (h, w) = range.get_size();
+            if first_non_empty.is_none() && h > 0 && w > 0 {
+                first_non_empty = Some(name.clone());
+            }
+            if first_table_like.is_none() && h > 0 && w >= 2 {
+                first_table_like = Some(name.clone());
+            }
+            sheets.push(SheetInfo {
+                name: name.clone(),
+                row_count: Some(h),
+                col_count: Some(w),
+            });
+        } else {
+            sheets.push(SheetInfo {
+                name: name.clone(),
+                row_count: None,
+                col_count: None,
+            });
+        }
+    }
+
+    // 显式指定优先级：参数勾选的工作表 > options.selected_sheets > options.sheet_name > 全部 > 自动挑选首个有数据的表
+    let explicit_sel = selected_sheets
+        .filter(|s| !s.is_empty())
+        .or_else(|| options.selected_sheets.as_deref().filter(|s| !s.is_empty()));
+
+    let pinned: Option<Vec<String>> = if let Some(sel) = explicit_sel {
         let matched: Vec<String> = sel
             .iter()
             .filter(|name| sheet_names.iter().any(|existing| existing == *name))
@@ -284,12 +518,25 @@ pub fn read_excel_sheets<R: Read + Seek>(
     let single_first_sheet = pinned.is_none() && !all_sheets;
     let candidates: Vec<String> = match pinned {
         Some(list) => list,
-        None if single_first_sheet => pick_table_like_sheet(&mut workbook, &sheet_names),
+        None if single_first_sheet => first_table_like
+            .or(first_non_empty)
+            .into_iter()
+            .collect(),
         None => sheet_names.clone(),
     };
 
+    let lead_needed = (options.header_row_index
+        + header::AUTO_SCAN_ROWS
+        + header::MAX_HEADER_ROWS
+        + 2)
+    .max(header::RAW_PREVIEW_ROWS);
+
     let mut tables = Vec::with_capacity(candidates.len());
+    let mut used_sheets = Vec::with_capacity(candidates.len());
     let mut empty_sheets: Vec<String> = Vec::new();
+    let mut raw_rows: Vec<Vec<String>> = Vec::new();
+    let mut detected_header_row = options.header_row_index;
+    let mut detected_header_count = usize::from(options.has_header);
 
     for sheet_name in candidates {
         if let Some(flag) = cancel {
@@ -308,13 +555,22 @@ pub fn read_excel_sheets<R: Read + Seek>(
             continue;
         }
 
-        let lead_needed = options.header_row_index + header::MAX_HEADER_ROWS + 2;
         let lead_rows: Vec<Vec<String>> = range
             .rows()
             .take(lead_needed.min(height))
             .map(|row| row.iter().map(format_cell).collect())
             .collect();
         let layout = header::resolve_header_layout(&lead_rows, width, options, true);
+        if used_sheets.is_empty() {
+            raw_rows = lead_rows
+                .iter()
+                .take(header::RAW_PREVIEW_ROWS)
+                .map(|row| row.iter().take(RAW_PREVIEW_COLS).cloned().collect())
+                .collect();
+            detected_header_row = layout.start;
+            detected_header_count = layout.count;
+        }
+
         let first_data_idx = if options.has_header {
             layout.first_data_row()
         } else {
@@ -348,6 +604,7 @@ pub fn read_excel_sheets<R: Read + Seek>(
             rows.push(cells);
         }
 
+        used_sheets.push(sheet_name.clone());
         tables.push(TableData {
             headers,
             rows,
@@ -371,48 +628,46 @@ pub fn read_excel_sheets<R: Read + Seek>(
         return Err(CoreError::EmptyData(detail));
     }
 
-    Ok(tables)
+    Ok(ExcelReadBundle {
+        sheets,
+        selected_sheets: used_sheets,
+        detected_header_row,
+        detected_header_count,
+        raw_rows,
+        tables,
+    })
 }
 
-/// 未指定工作表时的自动挑选：跳过封面/说明页（通常只有 1 列文字），
-/// 优先选择首个“像表格”的工作表（至少 2 列且有数据）。
-fn pick_table_like_sheet<RS: Read + Seek>(
-    workbook: &mut Sheets<RS>,
-    sheet_names: &[String],
-) -> Vec<String> {
-    let mut wide: Option<String> = None;
-    let mut any: Option<String> = None;
-
-    for name in sheet_names {
-        if let Ok(range) = workbook.worksheet_range(name) {
-            let (height, width) = range.get_size();
-            if height == 0 || width == 0 {
-                continue;
-            }
-            if any.is_none() {
-                any = Some(name.clone());
-            }
-            if width >= 2 {
-                wide = Some(name.clone());
-                break;
-            }
-        }
-    }
-
-    wide.or(any).into_iter().collect()
+/// Read one or multiple sheets from an Excel/ODS workbook stream.
+pub fn read_excel_sheets<R: Read + Seek>(
+    reader: R,
+    format: FileFormat,
+    options: &InputOptions,
+    selected_sheets: Option<&[String]>,
+    all_sheets: bool,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<Vec<TableData>> {
+    inspect_and_read_excel_sheets(reader, format, options, selected_sheets, all_sheets, cancel)
+        .map(|b| b.tables)
 }
 
-/// Read a single target sheet from an Excel/ODS workbook stream.
+/// Read a single target sheet (or union of `options.selected_sheets`) from an Excel/ODS workbook stream.
 pub fn read_excel_table<R: Read + Seek>(
     reader: R,
     format: FileFormat,
     options: &InputOptions,
     cancel: Option<&AtomicBool>,
 ) -> CoreResult<TableData> {
-    let mut tables = read_excel_sheets(reader, format, options, None, false, cancel)?;
-    tables
-        .pop()
-        .ok_or_else(|| CoreError::ExcelRead("未读取到有效工作表数据".to_string()))
+    if let Some(list) = options
+        .selected_sheets
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        let tables = read_excel_sheets(reader, format, options, Some(list), false, cancel)?;
+        return Ok(header::union_tables(tables, options.include_sheet_col));
+    }
+    let tables = read_excel_sheets(reader, format, options, None, false, cancel)?;
+    Ok(header::union_tables(tables, options.include_sheet_col))
 }
 
 #[cfg(test)]
@@ -595,5 +850,59 @@ mod tests {
         .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("为空表"), "unexpected message: {message}");
+    }
+
+    #[test]
+    fn previews_and_reads_multi_sheet_union_with_raw_rows() {
+        let mut wb = Workbook::new();
+        let s1 = wb.add_worksheet();
+        s1.set_name("一月").unwrap();
+        s1.write_string(0, 0, "姓名").unwrap();
+        s1.write_string(0, 1, "金额").unwrap();
+        s1.write_string(1, 0, "张三").unwrap();
+        s1.write_number(1, 1, 100.0).unwrap();
+
+        let s2 = wb.add_worksheet();
+        s2.set_name("二月").unwrap();
+        s2.write_string(0, 0, "金额").unwrap();
+        s2.write_string(0, 1, "备注").unwrap();
+        s2.write_string(0, 2, "姓名").unwrap();
+        s2.write_number(1, 0, 200.0).unwrap();
+        s2.write_string(1, 1, "奖金").unwrap();
+        s2.write_string(1, 2, "李四").unwrap();
+
+        let bytes = wb.save_to_buffer().unwrap();
+        let size = bytes.len() as u64;
+        let opts = InputOptions {
+            selected_sheets: Some(vec!["一月".into(), "二月".into()]),
+            include_sheet_col: true,
+            ..InputOptions::default()
+        };
+
+        let preview = preview_excel(
+            Cursor::new(bytes.clone()),
+            "月度.xlsx",
+            size,
+            FileFormat::Xlsx,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(preview.inspection.active_sheets, vec!["一月", "二月"]);
+        assert_eq!(preview.inspection.total_rows, 2);
+        assert_eq!(preview.inspection.total_cols, 4);
+        assert_eq!(
+            preview.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["来源工作表", "姓名", "金额", "备注"]
+        );
+        assert_eq!(preview.rows[0], vec!["一月", "张三", "100", ""]);
+        assert_eq!(preview.rows[1], vec!["二月", "李四", "200", "奖金"]);
+        assert!(preview.inspection.header_notice.as_deref().unwrap_or("").contains("2 个工作表"));
+        assert_eq!(preview.raw_row_count, 2);
+        assert_eq!(preview.raw_rows[0], vec!["姓名", "金额"]);
+
+        let table = read_excel_table(Cursor::new(bytes), FileFormat::Xlsx, &opts, None).unwrap();
+        assert_eq!(table.headers, vec!["来源工作表", "姓名", "金额", "备注"]);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[1], vec!["二月", "李四", "200", "奖金"]);
     }
 }

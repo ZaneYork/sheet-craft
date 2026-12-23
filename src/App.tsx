@@ -50,9 +50,11 @@ import { ValidateWorkspace } from "@/features/ValidateWorkspace";
 const DEFAULT_OPTIONS: InputOptions = {
   hasHeader: true,
   headerRowIndex: 0,
-  headerRowCount: 1,
+  headerRowCount: 0,
   previewLimit: 150,
   sheetName: null,
+  selectedSheets: null,
+  includeSheetCol: false,
   encoding: null,
   delimiter: null,
 };
@@ -162,18 +164,24 @@ export function App() {
     async (path: string, customOptions?: Partial<InputOptions>) => {
       setLoading(true);
       try {
-        const mergedOptions: InputOptions = {
-          ...DEFAULT_OPTIONS,
-          ...customOptions,
-        };
+        const mergedOptions: InputOptions = customOptions
+          ? {
+              ...DEFAULT_OPTIONS,
+              ...customOptions,
+            }
+          : { ...DEFAULT_OPTIONS };
         const preview = await previewFile(path, mergedOptions);
         setFile({
           path,
           options: {
             ...mergedOptions,
+            headerRowIndex: mergedOptions.headerRowIndex,
+            headerRowCount: mergedOptions.headerRowCount,
+            selectedSheets: mergedOptions.selectedSheets ?? null,
+            includeSheetCol: Boolean(mergedOptions.includeSheetCol),
             sheetName: preview.inspection.activeSheet,
-            encoding: preview.inspection.detectedEncoding,
-            delimiter: preview.inspection.detectedDelimiter,
+            encoding: mergedOptions.encoding ?? preview.inspection.detectedEncoding,
+            delimiter: mergedOptions.delimiter ?? preview.inspection.detectedDelimiter,
           },
           preview,
         });
@@ -434,7 +442,13 @@ export function App() {
   const handleChangeInputOptions = useCallback(
     (patch: Partial<InputOptions>) => {
       if (!file) return;
-      const nextOptions: InputOptions = { ...file.options, ...patch };
+      const nextOptions: InputOptions = {
+        ...file.options,
+        ...patch,
+      };
+      if ("selectedSheets" in patch) {
+        nextOptions.selectedSheets = patch.selectedSheets ?? null;
+      }
       void loadPath(file.path, nextOptions);
     },
     [file, loadPath]

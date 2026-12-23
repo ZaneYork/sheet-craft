@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowUp,
   Plus,
-  RefreshCw,
   SlidersHorizontal,
   Table2,
   Trash2,
@@ -23,16 +22,19 @@ import type {
   PlatformInfo,
   ProgressUpdate,
   TaskResult,
+  TextEncoding,
 } from "@/types/sheet";
 import {
   cancelTask,
   executeClean,
+  formatDelimiterLabel,
   isTauriRuntime,
   listenTaskProgress,
   previewClean,
 } from "@/lib/tauri";
 import { FileDropZone } from "@/components/FileDropZone";
 import { FileContextBar } from "@/components/FileContextBar";
+import { OutputPreviewBanner } from "@/components/OutputPreviewBanner";
 import { DataPreviewTable } from "@/components/DataPreviewTable";
 import { ExecutionFooter } from "@/components/ExecutionFooter";
 
@@ -82,7 +84,10 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
 }) => {
   const [mobileTab, setMobileTab] = useState<"preview" | "config">("preview");
   const [steps, setSteps] = useState<StepItem[]>([]);
+  const [previewMode, setPreviewMode] = useState<"output" | "source">("source");
   const [outputFormat, setOutputFormat] = useState<OutputFormat>("xlsx");
+  const [csvEncoding, setCsvEncoding] = useState<TextEncoding>("UTF-8-BOM");
+  const [csvDelimiter, setCsvDelimiter] = useState<string>(",");
   const [outputName, setOutputName] = useState<string>("清洗结果");
   const [outputDir, setOutputDir] = useState<string | null>(null);
 
@@ -107,9 +112,16 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
         step,
       }));
       setSteps(restored);
+      if (restored.length > 0) setPreviewMode("output");
     }
     if (appliedPreset.outputFormat === "xlsx" || appliedPreset.outputFormat === "csv" || appliedPreset.outputFormat === "txt") {
       setOutputFormat(appliedPreset.outputFormat);
+    }
+    if (typeof appliedPreset.csvEncoding === "string") {
+      setCsvEncoding(appliedPreset.csvEncoding as TextEncoding);
+    }
+    if (typeof appliedPreset.csvDelimiter === "string") {
+      setCsvDelimiter(appliedPreset.csvDelimiter);
     }
   }, [appliedPreset]);
 
@@ -132,12 +144,14 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
     setResult(null);
   }, [file?.path]);
 
-  // Real-time Rust preview whenever active steps change!
+  // Real-time Rust preview whenever active steps change! (cancellation-guarded)
   useEffect(() => {
     if (!file || activeSteps.length === 0 || !isTauriRuntime()) {
       setCleanPreview(null);
+      setPreviewLoading(false);
       return;
     }
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       setPreviewLoading(true);
       previewClean({
@@ -147,11 +161,22 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
         steps: activeSteps,
         limit: 150,
       })
-        .then(setCleanPreview)
-        .catch((err) => onNotify(`预览计算失败：${String(err)}`, true))
-        .finally(() => setPreviewLoading(false));
+        .then((res) => {
+          if (cancelled) return;
+          setCleanPreview(res);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          onNotify(`预览计算失败：${String(err)}`, true);
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
     }, 260);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [file, activeSteps, onNotify]);
 
   const addStep = (kind: CleanStep["type"]) => {
@@ -211,7 +236,10 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
         step = { type: "change_case", column_name: idCol, mode: "upper" };
         break;
     }
-    setSteps((prev) => [...prev, { id, enabled: true, step }]);
+    setSteps((prev) => {
+      if (prev.length === 0) setPreviewMode("output");
+      return [...prev, { id, enabled: true, step }];
+    });
   };
 
   const updateStep = (id: string, nextStep: CleanStep) => {
@@ -287,8 +315,8 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
       },
       csvOptions: {
         withHeader: true,
-        encoding: "UTF-8-BOM",
-        delimiter: ",",
+        encoding: csvEncoding,
+        delimiter: csvDelimiter,
       },
     };
 
@@ -317,6 +345,8 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
         inspection={file.preview.inspection}
         options={file.options}
         loading={loading}
+        rawRows={file.preview.rawRows}
+        rawRowCount={file.preview.rawRowCount}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
         onClearFile={onClearFile}
@@ -357,25 +387,94 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
             mobileTab === "preview" ? "flex flex-col" : "hidden lg:flex lg:flex-col"
           }`}
         >
-          {cleanPreview && (
-            <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 flex items-center justify-between text-[12px] shrink-0">
-              <span className="font-medium text-indigo-700 dark:text-indigo-300 tabular-nums">
-                实时清洗效果：原始 {cleanPreview.originalRows.toLocaleString()} 行 → 当前{" "}
-                {cleanPreview.resultRows.toLocaleString()} 行
-              </span>
-              {previewLoading && (
-                <RefreshCw className="w-3.5 h-3.5 text-indigo-500 animate-spin" />
-              )}
-            </div>
-          )}
-          <DataPreviewTable
-            columns={previewColumns}
-            rows={cleanPreview ? cleanPreview.rows : file.preview.rows}
-            totalRows={
-              cleanPreview ? cleanPreview.resultRows : file.preview.inspection.totalRows
+          <OutputPreviewBanner
+            tabs={[
+              {
+                id: "output",
+                label: "清洗输出预览",
+                badge: cleanPreview
+                  ? cleanPreview.resultRows
+                  : file.preview.inspection.totalRows,
+              },
+              {
+                id: "source",
+                label: "源表数据",
+                badge: file.preview.inspection.totalRows,
+              },
+            ]}
+            activeTab={previewMode}
+            onSelectTab={(id) => setPreviewMode(id as "output" | "source")}
+            loading={previewMode === "output" && previewLoading}
+            outputFileName={
+              previewMode === "output"
+                ? `${outputName.trim() || "清洗结果"}.${outputFormat}`
+                : null
             }
-            truncated={cleanPreview ? cleanPreview.truncated : file.preview.truncated}
+            summaryText={
+              previewMode === "output"
+                ? cleanPreview
+                  ? (() => {
+                      const delta =
+                        cleanPreview.resultRows - cleanPreview.originalRows;
+                      const deltaText =
+                        delta === 0
+                          ? "行数不变"
+                          : delta > 0
+                            ? `+${delta.toLocaleString()} 行`
+                            : `${delta.toLocaleString()} 行`;
+                      return `原始 ${cleanPreview.originalRows.toLocaleString()} 行 → 输出 ${cleanPreview.resultRows.toLocaleString()} 行（${deltaText}）· ${columns.length} 列 → ${cleanPreview.headers.length} 列`;
+                    })()
+                  : "尚未添加清洗步骤，当前按原表结构预览"
+                : null
+            }
+            badges={
+              previewMode === "output"
+                ? [
+                    `.${outputFormat}`,
+                    ...(outputFormat !== "xlsx"
+                      ? [csvEncoding, formatDelimiterLabel(csvDelimiter)]
+                      : []),
+                    ...(activeSteps.length > 0
+                      ? [`已应用 ${activeSteps.length} 步`]
+                      : []),
+                  ]
+                : undefined
+            }
           />
+          {previewMode === "output" ? (
+            <DataPreviewTable
+              columns={previewColumns}
+              rows={cleanPreview ? cleanPreview.rows : file.preview.rows}
+              totalRows={
+                cleanPreview
+                  ? cleanPreview.resultRows
+                  : file.preview.inspection.totalRows
+              }
+              truncated={
+                cleanPreview ? cleanPreview.truncated : file.preview.truncated
+              }
+              emptyText="当前清洗条件过滤后无剩余数据行"
+            />
+          ) : (
+            <DataPreviewTable
+              columns={file.preview.columns}
+              rows={file.preview.rows}
+              totalRows={file.preview.inspection.totalRows}
+              truncated={file.preview.truncated}
+              onSetHeaderRow={(idx) =>
+                onChangeInputOptions({
+                  hasHeader: true,
+                  headerRowIndex:
+                    file.preview.inspection.headerRowIndex +
+                    (file.preview.inspection.hasHeader
+                      ? file.preview.inspection.headerRowCount
+                      : 0) +
+                    idx,
+                  headerRowCount: 1,
+                })
+              }
+            />
+          )}
         </div>
 
         {/* Right: Composable Step Stack */}
@@ -774,6 +873,29 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
                 <option value="txt" className="bg-[var(--bg-surface)]">.txt</option>
               </select>
             </div>
+            {outputFormat !== "xlsx" && (
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={csvEncoding}
+                  onChange={(e) => setCsvEncoding(e.target.value as TextEncoding)}
+                  className="h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[12px]"
+                >
+                  <option value="UTF-8-BOM" className="bg-[var(--bg-surface)]">UTF-8 BOM (Excel 推荐)</option>
+                  <option value="UTF-8" className="bg-[var(--bg-surface)]">UTF-8</option>
+                  <option value="GB18030" className="bg-[var(--bg-surface)]">GB18030</option>
+                </select>
+                <select
+                  value={csvDelimiter}
+                  onChange={(e) => setCsvDelimiter(e.target.value)}
+                  className="h-8 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[12px]"
+                >
+                  <option value="," className="bg-[var(--bg-surface)]">分隔符：逗号 (,)</option>
+                  <option value="|" className="bg-[var(--bg-surface)]">分隔符：竖线 (|)</option>
+                  <option value={"\t"} className="bg-[var(--bg-surface)]">分隔符：Tab</option>
+                  <option value=";" className="bg-[var(--bg-surface)]">分隔符：分号 (;)</option>
+                </select>
+              </div>
+            )}
           </section>
         </div>
       </div>
@@ -791,6 +913,8 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
           onSavePreset(`清洗方案 (${activeSteps.length} 步)`, {
             steps: activeSteps,
             outputFormat,
+            csvEncoding,
+            csvDelimiter,
           })
         }
         onExecute={() => void handleExecute()}

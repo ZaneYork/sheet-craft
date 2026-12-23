@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use sheet_core::io::writer::sanitize_filename;
 use sheet_core::{
     CleanConfig, CleanStep, ConvertConfig, InputOptions, MergeConfig, MergeInputItem, PresetItem,
-    ReconcileConfig, SplitConfig, SummarizeConfig, ValidateConfig, ValidationRule, dry_run_split,
-    execute_clean, execute_convert, execute_merge, execute_reconcile, execute_split,
-    execute_summarize, execute_validate, inspect_and_preview_merge, preview_clean, preview_reconcile,
-    preview_source, preview_summarize, preview_validate,
+    ReconcileConfig, SplitConfig, SummarizeConfig, ValidateConfig, ValidationExportMode,
+    ValidationRule, dry_run_split, execute_clean, execute_convert, execute_merge, execute_reconcile,
+    execute_split, execute_summarize, execute_validate, inspect_and_preview_merge, preview_clean,
+    preview_convert, preview_reconcile, preview_source, preview_split, preview_summarize,
+    preview_validate,
 };
 
 use crate::context_menu;
@@ -301,6 +302,32 @@ pub fn dispatch(command: &str, body: Value, state: &Arc<AppState>) -> Result<Val
                 .map_err(|e| e.to_string())?;
             to_json(res)
         }
+        "preview_split_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                path: String,
+                display_name: Option<String>,
+                input_options: Option<InputOptions>,
+                config: SplitConfig,
+                max_groups: Option<usize>,
+                rows_per_group: Option<usize>,
+            }
+            let args: Args = parse_args(body)?;
+            let opts = args.input_options.unwrap_or_default();
+            let (file, name, _) = open_readable_file(&args.path, args.display_name.as_deref())?;
+            let res = preview_split(
+                file,
+                &name,
+                &opts,
+                &args.config,
+                args.max_groups.unwrap_or(12),
+                args.rows_per_group.unwrap_or(20),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(res)
+        }
         "execute_split_cmd" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -407,6 +434,23 @@ pub fn dispatch(command: &str, body: Value, state: &Arc<AppState>) -> Result<Val
             })();
             state.remove_task(&args.task_id);
             to_json(res?)
+        }
+        "preview_convert_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                path: String,
+                display_name: Option<String>,
+                input_options: Option<InputOptions>,
+                config: ConvertConfig,
+                row_limit: Option<usize>,
+            }
+            let args: Args = parse_args(body)?;
+            let opts = args.input_options.unwrap_or_default();
+            let (file, name, _) = open_readable_file(&args.path, args.display_name.as_deref())?;
+            let res = preview_convert(file, &name, &opts, &args.config, args.row_limit.unwrap_or(50))
+                .map_err(|e| e.to_string())?;
+            to_json(res)
         }
         "execute_convert_cmd" => {
             #[derive(Deserialize)]
@@ -587,13 +631,22 @@ pub fn dispatch(command: &str, body: Value, state: &Arc<AppState>) -> Result<Val
                 display_name: Option<String>,
                 input_options: Option<InputOptions>,
                 rules: Vec<ValidationRule>,
+                export_mode: Option<ValidationExportMode>,
                 limit: Option<usize>,
             }
             let args: Args = parse_args(body)?;
             let opts = args.input_options.unwrap_or_default();
+            let mode = args.export_mode.unwrap_or(ValidationExportMode::InvalidOnly);
             let (file, name, _) = open_readable_file(&args.path, args.display_name.as_deref())?;
-            let res = preview_validate(file, &name, &opts, &args.rules, args.limit.unwrap_or(100))
-                .map_err(|e| e.to_string())?;
+            let res = preview_validate(
+                file,
+                &name,
+                &opts,
+                &args.rules,
+                mode,
+                args.limit.unwrap_or(100),
+            )
+            .map_err(|e| e.to_string())?;
             to_json(res)
         }
         "execute_validate_cmd" => {

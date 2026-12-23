@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   FileSpreadsheet,
   FileText,
   ShieldCheck,
@@ -7,7 +8,9 @@ import {
   Table2,
 } from "lucide-react";
 import type {
+  ColumnMeta,
   ConvertConfig,
+  ConvertPreviewResult,
   InputOptions,
   LoadedFileState,
   OutputFormat,
@@ -19,11 +22,14 @@ import type {
 import {
   cancelTask,
   executeConvert,
+  formatDelimiterLabel,
   isTauriRuntime,
   listenTaskProgress,
+  previewConvert,
 } from "@/lib/tauri";
 import { FileDropZone } from "@/components/FileDropZone";
 import { FileContextBar } from "@/components/FileContextBar";
+import { OutputPreviewBanner } from "@/components/OutputPreviewBanner";
 import { DataPreviewTable } from "@/components/DataPreviewTable";
 import { ExecutionFooter } from "@/components/ExecutionFooter";
 
@@ -64,6 +70,13 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
   const [textGuard, setTextGuard] = useState<boolean>(true);
   const [outputDir, setOutputDir] = useState<string | null>(null);
 
+  const [previewMode, setPreviewMode] = useState<"output" | "source">("output");
+  const [textSubMode, setTextSubMode] = useState<"table" | "raw">("table");
+  const [convertPreview, setConvertPreview] = useState<ConvertPreviewResult | null>(null);
+  const [convertPreviewLoading, setConvertPreviewLoading] = useState(false);
+  const [convertPreviewError, setConvertPreviewError] = useState<string | null>(null);
+  const [activeSheetIdx, setActiveSheetIdx] = useState<number>(0);
+
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<ProgressUpdate | null>(null);
   const [result, setResult] = useState<TaskResult | null>(null);
@@ -85,6 +98,9 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
   // Smart default target format: Excel -> CSV, CSV/TXT -> XLSX
   useEffect(() => {
     setResult(null);
+    setActiveSheetIdx(0);
+    setConvertPreview(null);
+    setConvertPreviewError(null);
     if (!file) return;
     const fmt = file.preview.inspection.format;
     if (fmt === "csv" || fmt === "txt") {
@@ -93,6 +109,129 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
       setTargetFormat("csv");
     }
   }, [file?.path]);
+
+  const explicitSelectedSheets = useMemo(() => {
+    if (
+      file?.options.selectedSheets &&
+      file.options.selectedSheets.length >= 2
+    ) {
+      return file.options.selectedSheets;
+    }
+    return null;
+  }, [file?.options.selectedSheets]);
+
+  // Auto-fetch conversion output preview (debounced 280ms, cancellation-guarded)
+  useEffect(() => {
+    if (!file || !isTauriRuntime()) {
+      setConvertPreview(null);
+      setConvertPreviewError(null);
+      setConvertPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setConvertPreviewLoading(true);
+      setConvertPreviewError(null);
+
+      const cfg: ConvertConfig = {
+        targetFormat,
+        exportAllSheets: explicitSelectedSheets ? false : exportAllSheets,
+        selectedSheets: explicitSelectedSheets,
+        packageZip,
+        excelStyle: {
+          withHeader,
+          freezeHeader,
+          autoColWidth,
+          textGuard,
+        },
+        csvOptions: {
+          withHeader,
+          encoding: csvEncoding,
+          delimiter: csvDelimiter,
+        },
+      };
+
+      previewConvert({
+        path: file.path,
+        displayName: file.preview.inspection.fileName,
+        inputOptions: file.options,
+        config: cfg,
+        rowLimit: 50,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          setConvertPreview(res);
+          setConvertPreviewError(null);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setConvertPreview(null);
+          setConvertPreviewError(String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setConvertPreviewLoading(false);
+        });
+    }, 280);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    file,
+    targetFormat,
+    exportAllSheets,
+    explicitSelectedSheets,
+    packageZip,
+    withHeader,
+    freezeHeader,
+    autoColWidth,
+    textGuard,
+    csvEncoding,
+    csvDelimiter,
+  ]);
+
+  const safeSheetIdx =
+    convertPreview && convertPreview.sheets.length > 0
+      ? Math.min(activeSheetIdx, convertPreview.sheets.length - 1)
+      : 0;
+  const activePreviewSheet = convertPreview?.sheets[safeSheetIdx] ?? null;
+
+  const activePreviewColumns: ColumnMeta[] = useMemo(() => {
+    if (!activePreviewSheet) return [];
+    const srcColumns = file?.preview.columns ?? [];
+    return activePreviewSheet.headers.map((name, index) => ({
+      index,
+      name,
+      inferredType:
+        srcColumns.find((c) => c.name === name)?.inferredType ?? "text",
+      nonEmptyCount: activePreviewSheet.rows.length,
+      sampleValues: [],
+    }));
+  }, [activePreviewSheet, file?.preview.columns]);
+
+  const outputBadges = useMemo(() => {
+    const badges: string[] = [`.${targetFormat}`];
+    if (targetFormat === "xlsx") {
+      if (textGuard) badges.push("长数字文本保真");
+      if (freezeHeader) badges.push("冻结首行");
+    } else {
+      badges.push(csvEncoding);
+      badges.push(formatDelimiterLabel(csvDelimiter));
+      badges.push(withHeader ? "含表头" : "无表头");
+    }
+    if (convertPreview?.isZip) badges.push("ZIP 打包");
+    return badges;
+  }, [
+    targetFormat,
+    textGuard,
+    freezeHeader,
+    csvEncoding,
+    csvDelimiter,
+    withHeader,
+    convertPreview?.isZip,
+  ]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -122,7 +261,8 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
 
   const buildConfig = (): ConvertConfig => ({
     targetFormat,
-    exportAllSheets,
+    exportAllSheets: explicitSelectedSheets ? false : exportAllSheets,
+    selectedSheets: explicitSelectedSheets,
     packageZip,
     excelStyle: {
       withHeader,
@@ -187,6 +327,10 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
         inspection={file.preview.inspection}
         options={file.options}
         loading={loading}
+        allowMultiSheet={true}
+        showIncludeSheetCol={false}
+        rawRows={file.preview.rawRows}
+        rawRowCount={file.preview.rawRowCount}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
         onClearFile={onClearFile}
@@ -226,12 +370,161 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
             mobileTab === "preview" ? "flex flex-col" : "hidden lg:flex lg:flex-col"
           }`}
         >
-          <DataPreviewTable
-            columns={file.preview.columns}
-            rows={file.preview.rows}
-            totalRows={file.preview.inspection.totalRows}
-            truncated={file.preview.truncated}
+          <OutputPreviewBanner
+            tabs={[
+              {
+                id: "output",
+                label: "即将输出预览",
+                badge: convertPreview
+                  ? `${convertPreview.sheetCount} 表`
+                  : undefined,
+              },
+              {
+                id: "source",
+                label: "源表数据",
+                badge: file.preview.inspection.totalRows,
+              },
+            ]}
+            activeTab={previewMode}
+            onSelectTab={(id) => setPreviewMode(id as "output" | "source")}
+            loading={previewMode === "output" && convertPreviewLoading}
+            rightSlot={
+              previewMode === "output" && targetFormat !== "xlsx" ? (
+                <div className="inline-flex items-center p-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                  <button
+                    type="button"
+                    onClick={() => setTextSubMode("table")}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      textSubMode === "table"
+                        ? "bg-[var(--bg-surface)] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    表格视图
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTextSubMode("raw")}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      textSubMode === "raw"
+                        ? "bg-[var(--bg-surface)] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    文本原文
+                  </button>
+                </div>
+              ) : undefined
+            }
+            outputFileName={
+              previewMode === "output"
+                ? (convertPreview?.primaryOutputName ?? null)
+                : null
+            }
+            summaryText={
+              previewMode === "output" && convertPreview
+                ? `共 ${convertPreview.sheetCount} 个输出表 · 合计 ${convertPreview.totalRows.toLocaleString()} 行`
+                : null
+            }
+            badges={previewMode === "output" ? outputBadges : undefined}
+            items={
+              previewMode === "output" &&
+              convertPreview &&
+              convertPreview.sheets.length > 0
+                ? convertPreview.sheets.map((s, idx) => ({
+                    id: String(idx),
+                    label: s.outputName,
+                    count: s.totalRows,
+                  }))
+                : undefined
+            }
+            activeItemId={String(safeSheetIdx)}
+            onSelectItem={(id) => setActiveSheetIdx(Number(id) || 0)}
           />
+
+          {previewMode === "output" ? (
+            convertPreviewError ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-2 bg-[var(--bg-surface)]">
+                <AlertCircle className="w-6 h-6 text-rose-500" />
+                <div className="text-[13px] font-medium text-rose-600 dark:text-rose-400">
+                  转换预览计算失败
+                </div>
+                <div className="text-[12px] text-[var(--text-muted)] max-w-md break-words">
+                  {convertPreviewError}
+                </div>
+              </div>
+            ) : targetFormat !== "xlsx" &&
+              textSubMode === "raw" &&
+              activePreviewSheet &&
+              activePreviewSheet.textPreview !== null ? (
+              <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-surface)]">
+                <div className="flex-1 min-h-0 overflow-auto overscroll-contain p-3">
+                  <div className="font-mono text-[12px] leading-relaxed text-[var(--text-primary)] whitespace-pre">
+                    {activePreviewSheet.textPreview
+                      .split(/\r?\n/)
+                      .map((line, lineIdx) => (
+                        <div
+                          key={lineIdx}
+                          className="flex hover:bg-[var(--bg-hover)]/50 rounded-sm"
+                        >
+                          <span className="w-10 pr-3 text-right select-none text-[var(--text-muted)] tabular-nums shrink-0">
+                            {lineIdx + 1}
+                          </span>
+                          <span className="flex-1">{line}</span>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+                <div className="h-8 px-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between text-[11px] text-[var(--text-muted)] shrink-0">
+                  <span className="tabular-nums">
+                    预览前 30 行 · 导出编码：{csvEncoding} · 分隔符：
+                    {formatDelimiterLabel(csvDelimiter)}
+                  </span>
+                </div>
+              </div>
+            ) : activePreviewSheet ? (
+              <DataPreviewTable
+                columns={activePreviewColumns}
+                rows={activePreviewSheet.rows}
+                totalRows={activePreviewSheet.totalRows}
+                truncated={
+                  activePreviewSheet.totalRows > activePreviewSheet.rows.length
+                }
+                emptyText="当前工作表无可预览的数据行"
+              />
+            ) : (
+              <DataPreviewTable
+                columns={[]}
+                rows={[]}
+                totalRows={0}
+                truncated={false}
+                emptyText={
+                  !isTauriRuntime()
+                    ? "请在桌面端或本地服务环境中实时预览转换输出"
+                    : "正在计算转换输出预览…"
+                }
+              />
+            )
+          ) : (
+            <DataPreviewTable
+              columns={file.preview.columns}
+              rows={file.preview.rows}
+              totalRows={file.preview.inspection.totalRows}
+              truncated={file.preview.truncated}
+              onSetHeaderRow={(idx) =>
+                onChangeInputOptions({
+                  hasHeader: true,
+                  headerRowIndex:
+                    file.preview.inspection.headerRowIndex +
+                    (file.preview.inspection.hasHeader
+                      ? file.preview.inspection.headerRowCount
+                      : 0) +
+                    idx,
+                  headerRowCount: 1,
+                })
+              }
+            />
+          )}
         </div>
 
         <div
@@ -313,17 +606,30 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
                 />
                 <span>自动适应列宽</span>
               </label>
-              {isSourceExcel && hasMultipleSheets && (
-                <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={exportAllSheets}
-                    onChange={(e) => setExportAllSheets(e.target.checked)}
-                    className="accent-indigo-600"
-                  />
-                  <span>保留原工作簿全部 {file.preview.inspection.sheets.length} 个工作表</span>
-                </label>
-              )}
+              {isSourceExcel &&
+                (explicitSelectedSheets ? (
+                  <div className="rounded-lg border border-indigo-500/25 bg-[var(--accent-soft)]/50 px-2.5 py-2 text-[12px] text-indigo-700 dark:text-indigo-300">
+                    已通过顶部工作表选择器选定{" "}
+                    <span className="font-semibold tabular-nums">
+                      {explicitSelectedSheets.length}
+                    </span>{" "}
+                    个工作表分别转换
+                  </div>
+                ) : (
+                  hasMultipleSheets && (
+                    <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={exportAllSheets}
+                        onChange={(e) => setExportAllSheets(e.target.checked)}
+                        className="accent-indigo-600"
+                      />
+                      <span>
+                        保留原工作簿全部 {file.preview.inspection.sheets.length} 个工作表
+                      </span>
+                    </label>
+                  )
+                ))}
             </section>
           ) : (
             <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-3">
@@ -364,7 +670,7 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
                 >
                   <option value="," className="bg-[var(--bg-surface)]">逗号 (,)</option>
                   <option value="|" className="bg-[var(--bg-surface)]">竖线 (|)</option>
-                  <option value="\t" className="bg-[var(--bg-surface)]">制表符 (Tab)</option>
+                  <option value={"\t"} className="bg-[var(--bg-surface)]">制表符 (Tab)</option>
                   <option value=";" className="bg-[var(--bg-surface)]">分号 (;)</option>
                 </select>
               </div>
@@ -379,18 +685,16 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
                 <span>输出表头行</span>
               </label>
 
-              {isSourceExcel && hasMultipleSheets && (
-                <div className="space-y-2 pt-1 border-t border-[var(--border-subtle)]">
-                  <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={exportAllSheets}
-                      onChange={(e) => setExportAllSheets(e.target.checked)}
-                      className="accent-indigo-600"
-                    />
-                    <span>导出全部 {file.preview.inspection.sheets.length} 个工作表</span>
-                  </label>
-                  {exportAllSheets && (
+              {isSourceExcel &&
+                (explicitSelectedSheets ? (
+                  <div className="space-y-2 pt-1 border-t border-[var(--border-subtle)]">
+                    <div className="rounded-lg border border-indigo-500/25 bg-[var(--accent-soft)]/50 px-2.5 py-2 text-[12px] text-indigo-700 dark:text-indigo-300">
+                      已通过顶部工作表选择器选定{" "}
+                      <span className="font-semibold tabular-nums">
+                        {explicitSelectedSheets.length}
+                      </span>{" "}
+                      个工作表分别转换
+                    </div>
                     <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] cursor-pointer">
                       <input
                         type="checkbox"
@@ -400,9 +704,35 @@ export const ConvertWorkspace: React.FC<ConvertWorkspaceProps> = ({
                       />
                       <span>将多个导出文件打包为 .zip</span>
                     </label>
-                  )}
-                </div>
-              )}
+                  </div>
+                ) : (
+                  hasMultipleSheets && (
+                    <div className="space-y-2 pt-1 border-t border-[var(--border-subtle)]">
+                      <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={exportAllSheets}
+                          onChange={(e) => setExportAllSheets(e.target.checked)}
+                          className="accent-indigo-600"
+                        />
+                        <span>
+                          导出全部 {file.preview.inspection.sheets.length} 个工作表
+                        </span>
+                      </label>
+                      {exportAllSheets && (
+                        <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={packageZip}
+                            onChange={(e) => setPackageZip(e.target.checked)}
+                            className="accent-indigo-600"
+                          />
+                          <span>将多个导出文件打包为 .zip</span>
+                        </label>
+                      )}
+                    </div>
+                  )
+                ))}
             </section>
           )}
         </div>

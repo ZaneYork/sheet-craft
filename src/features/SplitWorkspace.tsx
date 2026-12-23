@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  AlertCircle,
   ChevronDown,
   ChevronRight,
   FileSpreadsheet,
@@ -9,6 +10,7 @@ import {
   Table2,
 } from "lucide-react";
 import type {
+  ColumnMeta,
   DateGranularity,
   InputOptions,
   LoadedFileState,
@@ -18,6 +20,7 @@ import type {
   SplitConfig,
   SplitDryRunResult,
   SplitOutputTarget,
+  SplitPreviewResult,
   TaskResult,
   TextEncoding,
 } from "@/types/sheet";
@@ -27,9 +30,11 @@ import {
   executeSplit,
   isTauriRuntime,
   listenTaskProgress,
+  previewSplit,
 } from "@/lib/tauri";
 import { FileDropZone } from "@/components/FileDropZone";
 import { FileContextBar } from "@/components/FileContextBar";
+import { OutputPreviewBanner } from "@/components/OutputPreviewBanner";
 import { DataPreviewTable } from "@/components/DataPreviewTable";
 import { ExecutionFooter } from "@/components/ExecutionFooter";
 
@@ -83,7 +88,12 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [outputDir, setOutputDir] = useState<string | null>(null);
 
-  // Full-file dry run & execution state
+  // Output preview & full-file dry run & execution state
+  const [previewMode, setPreviewMode] = useState<"output" | "source">("output");
+  const [splitPreview, setSplitPreview] = useState<SplitPreviewResult | null>(null);
+  const [splitPreviewLoading, setSplitPreviewLoading] = useState(false);
+  const [splitPreviewError, setSplitPreviewError] = useState<string | null>(null);
+  const [selectedGroupIdx, setSelectedGroupIdx] = useState<number>(0);
   const [exactDryRun, setExactDryRun] = useState<SplitDryRunResult | null>(null);
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [running, setRunning] = useState(false);
@@ -147,15 +157,150 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
     return dCol?.name ?? columns[0]?.name ?? "";
   }, [dateColumn, columns]);
 
-  // Reset result & exact dry-run when file changes or is cleared
+  // Reset result & preview state when file changes or is cleared
   useEffect(() => {
     setResult(null);
+    setSelectedGroupIdx(0);
+    setSplitPreview(null);
+    setSplitPreviewError(null);
   }, [file?.path]);
 
   // Reset exact dry-run when config or file changes
   useEffect(() => {
     setExactDryRun(null);
   }, [file?.path, mode, rowsPerChunk, effectiveSplitCol, effectiveDateCol, dateGranularity, customMonths, skipEmptyGroup, sortGroups]);
+
+  // Auto-fetch exact split output preview (debounced 300ms, cancellation-guarded)
+  useEffect(() => {
+    if (!file || !isTauriRuntime()) {
+      setSplitPreview(null);
+      setSplitPreviewError(null);
+      setSplitPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setSplitPreviewLoading(true);
+      setSplitPreviewError(null);
+
+      const cfg: SplitConfig = {
+        mode:
+          mode === "rows"
+            ? { type: "rows", max_rows: Math.max(1, rowsPerChunk) }
+            : mode === "column"
+              ? {
+                  type: "column",
+                  column_name: effectiveSplitCol,
+                  skip_empty: skipEmptyGroup,
+                  empty_label: "未分类",
+                }
+              : {
+                  type: "date",
+                  column_name: effectiveDateCol,
+                  granularity: dateGranularity,
+                  custom_months: customMonths,
+                  custom_format: null,
+                },
+        outputTarget,
+        outputFormat,
+        csvOptions: {
+          withHeader,
+          encoding: csvEncoding,
+          delimiter: csvDelimiter,
+        },
+        excelStyle: {
+          withHeader,
+          freezeHeader,
+          autoColWidth,
+          textGuard,
+        },
+        packageZip,
+        nameTemplate,
+        addSeqCol,
+        selectedColumns: null,
+        sortGroups,
+      };
+
+      previewSplit({
+        path: file.path,
+        displayName: file.preview.inspection.fileName,
+        inputOptions: file.options,
+        config: cfg,
+        maxGroups: 24,
+        rowsPerGroup: 30,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          setSplitPreview(res);
+          setSplitPreviewError(null);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setSplitPreview(null);
+          setSplitPreviewError(String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setSplitPreviewLoading(false);
+        });
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    file,
+    mode,
+    rowsPerChunk,
+    effectiveSplitCol,
+    effectiveDateCol,
+    dateGranularity,
+    customMonths,
+    skipEmptyGroup,
+    sortGroups,
+    outputTarget,
+    outputFormat,
+    packageZip,
+    nameTemplate,
+    addSeqCol,
+    withHeader,
+    csvEncoding,
+    csvDelimiter,
+    freezeHeader,
+    autoColWidth,
+    textGuard,
+  ]);
+
+  const safeGroupIdx =
+    splitPreview && splitPreview.groups.length > 0
+      ? Math.min(selectedGroupIdx, splitPreview.groups.length - 1)
+      : 0;
+  const activeGroup = splitPreview?.groups[safeGroupIdx] ?? null;
+
+  const activeGroupColumns: ColumnMeta[] = useMemo(() => {
+    if (!splitPreview) return [];
+    return splitPreview.headers.map((name, index) => ({
+      index,
+      name,
+      inferredType:
+        addSeqCol && name === "序号"
+          ? "number"
+          : (columns.find((c) => c.name === name)?.inferredType ?? "text"),
+      nonEmptyCount: activeGroup?.rows.length ?? 0,
+      sampleValues: [],
+    }));
+  }, [splitPreview, columns, addSeqCol, activeGroup]);
+
+  const outputBadges = useMemo(() => {
+    const badges: string[] = [
+      outputTarget === "multi_sheet" ? "单文件多 Sheet" : "独立文件",
+      outputTarget === "multi_sheet" ? ".xlsx" : `.${outputFormat}`,
+    ];
+    if (outputTarget === "multi_file" && packageZip) badges.push("ZIP 打包");
+    if (addSeqCol) badges.push("含序号列");
+    return badges;
+  }, [outputTarget, outputFormat, packageZip, addSeqCol]);
 
   const buildSplitConfig = (): SplitConfig => ({
     mode:
@@ -195,9 +340,22 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
     sortGroups,
   });
 
-  // Instant sample-based dry-run estimate (upgraded when exactDryRun is computed)
+  // Instant sample-based dry-run estimate (upgraded when splitPreview or exactDryRun is computed)
   const dryRunDisplay = useMemo(() => {
     if (!file) return null;
+
+    if (splitPreview) {
+      return {
+        isExact: true,
+        summary: splitPreview.outputSummary,
+        groups: splitPreview.groups.slice(0, 8).map((g, idx) => ({
+          idx,
+          label: g.outputName,
+          count: g.rowCount,
+        })),
+        extraCount: Math.max(0, splitPreview.groupCount - Math.min(8, splitPreview.groups.length)),
+      };
+    }
 
     const targetLabel =
       outputTarget === "multi_sheet"
@@ -211,6 +369,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
         isExact: true,
         summary: `全量精确预演：将生成 ${exactDryRun.groupCount} ${targetLabel}（共 ${exactDryRun.totalRows.toLocaleString()} 行）`,
         groups: exactDryRun.groups.slice(0, 6).map((g) => ({
+          idx: null as number | null,
           label: g.label,
           count: g.rowCount,
         })),
@@ -226,6 +385,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
         isExact: true,
         summary: `预计拆分为 ${count} ${targetLabel}（每份最多 ${chunk.toLocaleString()} 行）`,
         groups: Array.from({ length: Math.min(count, 4) }, (_, idx) => ({
+          idx: null as number | null,
           label: `第 ${idx + 1} 份`,
           count: idx === count - 1 ? inspection.totalRows - idx * chunk : chunk,
         })),
@@ -257,7 +417,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
     }
 
     const sorted = Array.from(counts.entries())
-      .map(([label, count]) => ({ label, count }))
+      .map(([label, count]) => ({ idx: null as number | null, label, count }))
       .sort((a, b) => (sortGroups ? a.label.localeCompare(b.label) : b.count - a.count));
 
     return {
@@ -268,6 +428,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
     };
   }, [
     file,
+    splitPreview,
     exactDryRun,
     mode,
     rowsPerChunk,
@@ -398,6 +559,8 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
         inspection={file.preview.inspection}
         options={file.options}
         loading={loading}
+        rawRows={file.preview.rawRows}
+        rawRowCount={file.preview.rawRowCount}
         onChangeOptions={onChangeInputOptions}
         onReplaceFile={onPickFile}
         onClearFile={onClearFile}
@@ -438,27 +601,126 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
             mobileTab === "preview" ? "flex flex-col" : "hidden lg:flex lg:flex-col"
           }`}
         >
-          <DataPreviewTable
-            columns={file.preview.columns}
-            rows={file.preview.rows}
-            totalRows={file.preview.inspection.totalRows}
-            truncated={file.preview.truncated}
-            selectedColumn={
-              mode === "column"
-                ? effectiveSplitCol
-                : mode === "date"
-                  ? effectiveDateCol
-                  : null
+          <OutputPreviewBanner
+            tabs={[
+              {
+                id: "output",
+                label: "即将输出预览",
+                badge: splitPreview ? `${splitPreview.groupCount} 组` : undefined,
+              },
+              {
+                id: "source",
+                label: "源表数据",
+                badge: file.preview.inspection.totalRows,
+              },
+            ]}
+            activeTab={previewMode}
+            onSelectTab={(id) => setPreviewMode(id as "output" | "source")}
+            loading={previewMode === "output" && splitPreviewLoading}
+            outputFileName={
+              previewMode === "output"
+                ? (splitPreview?.primaryOutputName ?? null)
+                : null
             }
-            onSelectColumn={handleSelectColumnFromTable}
-            onSetHeaderRow={(idx) =>
-              onChangeInputOptions({
-                hasHeader: true,
-                headerRowIndex: file.options.headerRowIndex + idx + 1,
-                headerRowCount: 1,
-              })
+            summaryText={
+              previewMode === "output"
+                ? (splitPreview?.outputSummary ?? null)
+                : null
             }
+            badges={previewMode === "output" ? outputBadges : undefined}
+            items={
+              previewMode === "output" && splitPreview && splitPreview.groups.length > 0
+                ? splitPreview.groups.map((g, idx) => ({
+                    id: String(idx),
+                    label: g.outputName,
+                    count: g.rowCount,
+                  }))
+                : undefined
+            }
+            activeItemId={String(safeGroupIdx)}
+            onSelectItem={(id) => setSelectedGroupIdx(Number(id) || 0)}
           />
+
+          {previewMode === "output" ? (
+            splitPreviewError ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-2 bg-[var(--bg-surface)]">
+                <AlertCircle className="w-6 h-6 text-rose-500" />
+                <div className="text-[13px] font-medium text-rose-600 dark:text-rose-400">
+                  拆分预览计算失败
+                </div>
+                <div className="text-[12px] text-[var(--text-muted)] max-w-md break-words">
+                  {splitPreviewError}
+                </div>
+              </div>
+            ) : splitPreview && activeGroup ? (
+              <DataPreviewTable
+                columns={activeGroupColumns}
+                rows={activeGroup.rows}
+                totalRows={activeGroup.rowCount}
+                truncated={activeGroup.rowCount > activeGroup.rows.length}
+                selectedColumn={
+                  mode === "column"
+                    ? effectiveSplitCol
+                    : mode === "date"
+                      ? effectiveDateCol
+                      : null
+                }
+                onSelectColumn={(colName) => {
+                  if (columns.some((c) => c.name === colName)) {
+                    handleSelectColumnFromTable(colName);
+                  }
+                }}
+                emptyText="当前分组无数据行"
+              />
+            ) : splitPreview && splitPreview.groups.length === 0 ? (
+              <DataPreviewTable
+                columns={activeGroupColumns}
+                rows={[]}
+                totalRows={0}
+                truncated={false}
+                emptyText="当前拆分规则下未产生任何分组"
+              />
+            ) : (
+              <DataPreviewTable
+                columns={[]}
+                rows={[]}
+                totalRows={0}
+                truncated={false}
+                emptyText={
+                  !isTauriRuntime()
+                    ? "请在桌面端或本地服务环境中实时预览拆分输出"
+                    : "正在计算拆分输出预览…"
+                }
+              />
+            )
+          ) : (
+            <DataPreviewTable
+              columns={file.preview.columns}
+              rows={file.preview.rows}
+              totalRows={file.preview.inspection.totalRows}
+              truncated={file.preview.truncated}
+              selectedColumn={
+                mode === "column"
+                  ? effectiveSplitCol
+                  : mode === "date"
+                    ? effectiveDateCol
+                    : null
+              }
+              onSelectColumn={handleSelectColumnFromTable}
+              onSetHeaderRow={(idx) =>
+                onChangeInputOptions({
+                  hasHeader: true,
+                  headerRowIndex:
+                    file.preview.inspection.headerRowIndex +
+                    (file.preview.inspection.hasHeader
+                      ? file.preview.inspection.headerRowCount
+                      : 0) +
+                    idx,
+                  headerRowCount: 1,
+                })
+              }
+            />
+          )}
         </div>
 
         <div
@@ -684,7 +946,7 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
                     >
                       <option value="," className="bg-[var(--bg-surface)]">分隔符：逗号 (,)</option>
                       <option value="|" className="bg-[var(--bg-surface)]">分隔符：竖线 (|)</option>
-                      <option value="\t" className="bg-[var(--bg-surface)]">分隔符：Tab</option>
+                      <option value={"\t"} className="bg-[var(--bg-surface)]">分隔符：Tab</option>
                       <option value=";" className="bg-[var(--bg-surface)]">分隔符：分号 (;)</option>
                     </select>
                   </div>
@@ -716,15 +978,40 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = ({
                 {dryRunDisplay.summary}
               </p>
               <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {dryRunDisplay.groups.map((g) => (
-                  <span
-                    key={g.label}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11.5px] tabular-nums"
-                  >
-                    <span className="truncate max-w-[110px]">{g.label}</span>
-                    <span className="text-[var(--text-muted)]">{g.count}行</span>
-                  </span>
-                ))}
+                {dryRunDisplay.groups.map((g, listIdx) => {
+                  const isClickable = g.idx !== null;
+                  const isSelected = isClickable && previewMode === "output" && g.idx === safeGroupIdx;
+                  if (isClickable) {
+                    return (
+                      <button
+                        key={`${g.label}-${listIdx}`}
+                        type="button"
+                        onClick={() => {
+                          setPreviewMode("output");
+                          setSelectedGroupIdx(g.idx as number);
+                          setMobileTab("preview");
+                        }}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11.5px] tabular-nums transition-colors cursor-pointer ${
+                          isSelected
+                            ? "border-indigo-500/60 bg-[var(--bg-surface)] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                            : "bg-[var(--bg-surface)] border-[var(--border-subtle)] hover:border-indigo-500/40 hover:text-indigo-600 dark:hover:text-indigo-400"
+                        }`}
+                      >
+                        <span className="truncate max-w-[130px]">{g.label}</span>
+                        <span className="text-[var(--text-muted)]">{g.count}行</span>
+                      </button>
+                    );
+                  }
+                  return (
+                    <span
+                      key={`${g.label}-${listIdx}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11.5px] tabular-nums"
+                    >
+                      <span className="truncate max-w-[110px]">{g.label}</span>
+                      <span className="text-[var(--text-muted)]">{g.count}行</span>
+                    </span>
+                  );
+                })}
                 {dryRunDisplay.extraCount > 0 && (
                   <span className="px-2 py-0.5 text-[11.5px] text-[var(--text-muted)] tabular-nums">
                     +{dryRunDisplay.extraCount} 组…

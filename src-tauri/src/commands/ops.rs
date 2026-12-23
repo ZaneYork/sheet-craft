@@ -5,9 +5,10 @@ use chrono::Local;
 use serde::Deserialize;
 use sheet_core::io::writer::sanitize_filename;
 use sheet_core::{
-    ConvertConfig, InputOptions, MergeConfig, MergeInspection, MergeInputItem, SplitConfig,
-    SplitDryRunResult, TaskResult, dry_run_split, execute_convert, execute_merge, execute_split,
-    inspect_and_preview_merge,
+    ConvertConfig, ConvertPreviewResult, InputOptions, MergeConfig, MergeInspection,
+    MergeInputItem, SplitConfig, SplitDryRunResult, SplitPreviewResult, TaskResult, dry_run_split,
+    execute_convert, execute_merge, execute_split, inspect_and_preview_merge, preview_convert,
+    preview_split,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -87,6 +88,27 @@ pub async fn dry_run_split_cmd(
     })
     .await
     .map_err(|e| format!("预演任务异常：{e}"))?
+}
+
+#[tauri::command]
+pub async fn preview_split_cmd(
+    app: AppHandle,
+    path: String,
+    display_name: Option<String>,
+    input_options: Option<InputOptions>,
+    config: SplitConfig,
+    max_groups: Option<usize>,
+    rows_per_group: Option<usize>,
+) -> Result<SplitPreviewResult, String> {
+    let opts = input_options.unwrap_or_default();
+    let g_cap = max_groups.unwrap_or(12);
+    let r_cap = rows_per_group.unwrap_or(20);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (file, name, _) = open_readable_file(&app, &path, display_name.as_deref())?;
+        preview_split(file, &name, &opts, &config, g_cap, r_cap, None).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("拆分预览任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -202,6 +224,25 @@ pub async fn execute_merge_cmd(
 
     state.remove_task(&task_id);
     result
+}
+
+#[tauri::command]
+pub async fn preview_convert_cmd(
+    app: AppHandle,
+    path: String,
+    display_name: Option<String>,
+    input_options: Option<InputOptions>,
+    config: ConvertConfig,
+    row_limit: Option<usize>,
+) -> Result<ConvertPreviewResult, String> {
+    let opts = input_options.unwrap_or_default();
+    let cap = row_limit.unwrap_or(50);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (file, name, _) = open_readable_file(&app, &path, display_name.as_deref())?;
+        preview_convert(file, &name, &opts, &config, cap).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("转换预览任务异常：{e}"))?
 }
 
 #[tauri::command]

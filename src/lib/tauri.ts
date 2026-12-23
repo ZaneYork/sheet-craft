@@ -7,6 +7,7 @@ import type {
   CleanStep,
   ContextMenuStatus,
   ConvertConfig,
+  ConvertPreviewResult,
   InputOptions,
   LaunchAction,
   MergeConfig,
@@ -19,12 +20,14 @@ import type {
   ReconcileSummary,
   SplitConfig,
   SplitDryRunResult,
+  SplitPreviewResult,
   SummarizeConfig,
   SummarizePreviewResult,
   TablePreview,
   TaskResult,
   ValidateConfig,
   ValidatePreviewResult,
+  ValidationExportMode,
   ValidationRule,
 } from "@/types/sheet";
 
@@ -334,9 +337,11 @@ export async function previewFile(
   const fullOptions: InputOptions = {
     hasHeader: options?.hasHeader ?? true,
     headerRowIndex: options?.headerRowIndex ?? 0,
-    headerRowCount: options?.headerRowCount ?? 1,
+    headerRowCount: options?.headerRowCount ?? 0,
     previewLimit: options?.previewLimit ?? 150,
     sheetName: options?.sheetName ?? null,
+    selectedSheets: options?.selectedSheets ?? null,
+    includeSheetCol: options?.includeSheetCol ?? false,
     encoding: options?.encoding ?? null,
     delimiter: options?.delimiter ?? null,
   };
@@ -363,6 +368,24 @@ export async function dryRunSplit(
     displayName: displayName ?? null,
     inputOptions,
     config,
+  });
+}
+
+export async function previewSplit(params: {
+  path: string;
+  displayName?: string;
+  inputOptions: InputOptions;
+  config: SplitConfig;
+  maxGroups?: number;
+  rowsPerGroup?: number;
+}): Promise<SplitPreviewResult> {
+  return callBackend<SplitPreviewResult>("preview_split_cmd", {
+    path: params.path,
+    displayName: params.displayName ?? null,
+    inputOptions: params.inputOptions,
+    config: params.config,
+    maxGroups: params.maxGroups ?? 12,
+    rowsPerGroup: params.rowsPerGroup ?? 20,
   });
 }
 
@@ -407,6 +430,22 @@ export async function executeMerge(params: {
     sources: params.sources,
     config: params.config,
     outputDir: params.outputDir ?? null,
+  });
+}
+
+export async function previewConvert(params: {
+  path: string;
+  displayName?: string;
+  inputOptions: InputOptions;
+  config: ConvertConfig;
+  rowLimit?: number;
+}): Promise<ConvertPreviewResult> {
+  return callBackend<ConvertPreviewResult>("preview_convert_cmd", {
+    path: params.path,
+    displayName: params.displayName ?? null,
+    inputOptions: params.inputOptions,
+    config: params.config,
+    rowLimit: params.rowLimit ?? 50,
   });
 }
 
@@ -513,6 +552,7 @@ export async function previewValidate(params: {
   displayName?: string;
   inputOptions: InputOptions;
   rules: ValidationRule[];
+  exportMode?: ValidationExportMode;
   limit?: number;
 }): Promise<ValidatePreviewResult> {
   return callBackend<ValidatePreviewResult>("preview_validate_cmd", {
@@ -520,6 +560,7 @@ export async function previewValidate(params: {
     displayName: params.displayName ?? null,
     inputOptions: params.inputOptions,
     rules: params.rules,
+    exportMode: params.exportMode ?? "invalid_only",
     limit: params.limit ?? 100,
   });
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -8,11 +8,14 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::io::reader::read_sheets_source;
+use crate::io::csv_reader::inspect_and_read_csv;
+use crate::io::excel_reader::inspect_and_read_excel_sheets;
+use crate::io::header;
+use crate::io::reader::{read_sheets_source, resolve_format};
 use crate::io::writer::{build_csv_bytes, build_xlsx_bytes, sanitize_filename};
 use crate::model::{
-    CsvWriteOptions, ExcelStyleOptions, InputOptions, OutputFormat, ProgressUpdate, TableData,
-    TaskResult, default_true,
+    CsvWriteOptions, ExcelStyleOptions, InputOptions, OutputFormat, ProgressUpdate, SheetInfo,
+    TableData, TaskResult, default_true,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +50,8 @@ pub struct MergeConfig {
     pub skip_empty_rows: bool,
     #[serde(default = "default_merged_name")]
     pub output_name: String,
+    #[serde(default)]
+    pub column_aliases: HashMap<String, String>,
     #[serde(default)]
     pub excel_style: ExcelStyleOptions,
     #[serde(default)]
@@ -92,6 +97,17 @@ pub struct MergePreviewSheet {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MergeFileMeta {
+    pub file_name: String,
+    pub sheets: Vec<SheetInfo>,
+    pub selected_sheets: Vec<String>,
+    pub detected_header_row: usize,
+    pub detected_header_count: usize,
+    pub raw_rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MergePreviewResult {
     pub mode: MergeOutputMode,
     /// 单表模式下的合并结果列名 / 前 N 行
@@ -100,6 +116,8 @@ pub struct MergePreviewResult {
     pub total_rows: usize,
     pub preview_limit: usize,
     pub source_count: usize,
+    #[serde(default)]
+    pub output_file_name: String,
     /// 多 Sheet 模式下各来源的前 N 行
     pub sheets: Vec<MergePreviewSheet>,
 }
@@ -109,6 +127,8 @@ pub struct MergePreviewResult {
 pub struct MergeInspection {
     pub report: MergeHeaderReport,
     pub preview: MergePreviewResult,
+    #[serde(default)]
+    pub files: Vec<MergeFileMeta>,
 }
 
 pub struct MergeInputItem<R: Read + Seek> {
@@ -116,6 +136,48 @@ pub struct MergeInputItem<R: Read + Seek> {
     pub file_name: String,
     pub options: InputOptions,
     pub selected_sheets: Option<Vec<String>>,
+}
+
+fn apply_column_aliases(loaded: &mut [(String, TableData)], aliases: &HashMap<String, String>) {
+    if aliases.is_empty() {
+        return;
+    }
+    for (_, table) in loaded.iter_mut() {
+        let mut changed = false;
+        let mapped: Vec<String> = table
+            .headers
+            .iter()
+            .map(|h| {
+                if let Some(target) = aliases
+                    .get(h)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if target != h {
+                        changed = true;
+                    }
+                    target.to_string()
+                } else {
+                    h.clone()
+                }
+            })
+            .collect();
+        if changed {
+            table.headers = header::dedupe_headers(mapped);
+        }
+    }
+}
+
+fn merge_output_file_name(config: &MergeConfig) -> String {
+    let out_stem = sanitize_filename(&config.output_name);
+    match config.output_mode {
+        MergeOutputMode::MultiSheet => format!("{out_stem}.xlsx"),
+        MergeOutputMode::SingleSheet => match config.output_format {
+            OutputFormat::Xlsx => format!("{out_stem}.xlsx"),
+            OutputFormat::Csv => format!("{out_stem}.csv"),
+            OutputFormat::Txt => format!("{out_stem}.txt"),
+        },
+    }
 }
 
 /// Read every source (and every selected sheet) into memory, preserving order.
@@ -144,6 +206,59 @@ fn load_merge_sources<R: Read + Seek>(
         }
     }
     Ok(loaded)
+}
+
+/// Read every source once while also capturing per-file sheet metadata and raw leading rows.
+fn load_merge_sources_with_meta<R: Read + Seek>(
+    sources: Vec<MergeInputItem<R>>,
+    all_sheets: bool,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<(Vec<(String, TableData)>, Vec<MergeFileMeta>)> {
+    let mut loaded: Vec<(String, TableData)> = Vec::new();
+    let mut files: Vec<MergeFileMeta> = Vec::with_capacity(sources.len());
+
+    for mut item in sources {
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::Relaxed) {
+                return Err(CoreError::Cancelled);
+            }
+        }
+        let format = resolve_format(&mut item.reader, &item.file_name)?;
+        if format.is_excel() {
+            let bundle = inspect_and_read_excel_sheets(
+                item.reader,
+                format,
+                &item.options,
+                item.selected_sheets.as_deref(),
+                all_sheets,
+                cancel,
+            )?;
+            files.push(MergeFileMeta {
+                file_name: item.file_name.clone(),
+                sheets: bundle.sheets,
+                selected_sheets: bundle.selected_sheets,
+                detected_header_row: bundle.detected_header_row,
+                detected_header_count: bundle.detected_header_count,
+                raw_rows: bundle.raw_rows,
+            });
+            for t in bundle.tables {
+                loaded.push((item.file_name.clone(), t));
+            }
+        } else {
+            let bundle = inspect_and_read_csv(item.reader, &item.options, cancel)?;
+            files.push(MergeFileMeta {
+                file_name: item.file_name.clone(),
+                sheets: Vec::new(),
+                selected_sheets: Vec::new(),
+                detected_header_row: bundle.detected_header_row,
+                detected_header_count: bundle.detected_header_count,
+                raw_rows: bundle.raw_rows,
+            });
+            loaded.push((item.file_name.clone(), bundle.table));
+        }
+    }
+
+    Ok((loaded, files))
 }
 
 fn build_header_report(loaded: &[(String, TableData)]) -> MergeHeaderReport {
@@ -216,16 +331,21 @@ pub fn inspect_and_preview_merge<R: Read + Seek>(
     if total_inputs == 0 {
         return Err(CoreError::InvalidConfig("请至少选择一个待合并文件".to_string()));
     }
-    let loaded = load_merge_sources(sources, config.all_sheets, None)?;
+    let (mut loaded, files) = load_merge_sources_with_meta(sources, config.all_sheets, None)?;
     if loaded.is_empty() {
         return Err(CoreError::InvalidConfig(
             "没有读取到可合并的表格数据".to_string(),
         ));
     }
 
+    apply_column_aliases(&mut loaded, &config.column_aliases);
     let report = build_header_report(&loaded);
     let preview = build_merge_preview(&loaded, config, preview_limit)?;
-    Ok(MergeInspection { report, preview })
+    Ok(MergeInspection {
+        report,
+        preview,
+        files,
+    })
 }
 
 fn compute_base_headers(
@@ -373,6 +493,7 @@ fn build_merge_preview(
         });
     }
 
+    let output_file_name = merge_output_file_name(config);
     match config.output_mode {
         MergeOutputMode::MultiSheet => {
             let total_rows: usize = per_source.iter().map(|s| s.total_rows).sum();
@@ -384,6 +505,7 @@ fn build_merge_preview(
                 total_rows,
                 preview_limit: limit,
                 source_count,
+                output_file_name,
                 sheets: per_source,
             })
         }
@@ -411,6 +533,7 @@ fn build_merge_preview(
                 total_rows,
                 preview_limit: limit,
                 source_count,
+                output_file_name,
                 sheets: per_source,
             })
         }
@@ -426,12 +549,13 @@ pub fn preview_merge<R: Read + Seek>(
     if sources.is_empty() {
         return Err(CoreError::InvalidConfig("请至少选择一个待合并文件".to_string()));
     }
-    let loaded = load_merge_sources(sources, config.all_sheets, None)?;
+    let mut loaded = load_merge_sources(sources, config.all_sheets, None)?;
     if loaded.is_empty() {
         return Err(CoreError::InvalidConfig(
             "没有读取到可合并的表格数据".to_string(),
         ));
     }
+    apply_column_aliases(&mut loaded, &config.column_aliases);
     build_merge_preview(&loaded, config, preview_limit)
 }
 
@@ -499,6 +623,7 @@ where
         return Err(CoreError::InvalidConfig("没有读取到可合并的表格数据".to_string()));
     }
 
+    apply_column_aliases(&mut loaded, &config.column_aliases);
     fs::create_dir_all(output_dir)?;
     let out_stem = sanitize_filename(&config.output_name);
 
@@ -660,6 +785,7 @@ mod tests {
             add_source_sheet_col: false,
             skip_empty_rows: true,
             output_name: "月度汇总".to_string(),
+            column_aliases: HashMap::new(),
             excel_style: ExcelStyleOptions::default(),
             csv_options: CsvWriteOptions::default(),
         };
@@ -739,6 +865,7 @@ mod tests {
             add_source_sheet_col: false,
             skip_empty_rows: true,
             output_name: "跳过行合并".to_string(),
+            column_aliases: HashMap::new(),
             excel_style: ExcelStyleOptions::default(),
             csv_options: CsvWriteOptions::default(),
         };
@@ -793,6 +920,7 @@ mod tests {
             add_source_sheet_col: false,
             skip_empty_rows: true,
             output_name: "多级表头合并".to_string(),
+            column_aliases: HashMap::new(),
             excel_style: ExcelStyleOptions::default(),
             csv_options: CsvWriteOptions::default(),
         };
@@ -916,5 +1044,94 @@ mod tests {
         assert_eq!(inspection.preview.headers.len(), 5);
         assert_eq!(inspection.preview.rows.len(), 1);
         assert_eq!(inspection.preview.total_rows, 1);
+        assert_eq!(inspection.preview.output_file_name, "合并结果.xlsx");
+        assert_eq!(inspection.files.len(), 1);
+        assert_eq!(inspection.files[0].detected_header_count, 2);
+        assert!(!inspection.files[0].raw_rows.is_empty());
+    }
+
+    #[test]
+    fn applies_column_aliases_and_populates_file_meta_for_merge() {
+        let csv_a = "姓名,应收金额\n张三,100\n";
+        let csv_b = "姓名,金额\n李四,200\n";
+
+        let mut aliases = HashMap::new();
+        aliases.insert("应收金额".to_string(), "金额".to_string());
+
+        let cfg = MergeConfig {
+            alignment: HeaderAlignment::Union,
+            output_mode: MergeOutputMode::SingleSheet,
+            output_format: OutputFormat::Xlsx,
+            all_sheets: false,
+            add_source_file_col: false,
+            add_source_sheet_col: false,
+            skip_empty_rows: true,
+            output_name: "别名合并".to_string(),
+            column_aliases: aliases,
+            excel_style: ExcelStyleOptions::default(),
+            csv_options: CsvWriteOptions::default(),
+        };
+
+        let inspection = inspect_and_preview_merge(
+            vec![
+                MergeInputItem {
+                    reader: Cursor::new(csv_a.as_bytes()),
+                    file_name: "a.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+                MergeInputItem {
+                    reader: Cursor::new(csv_b.as_bytes()),
+                    file_name: "b.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+            ],
+            &cfg,
+            20,
+        )
+        .unwrap();
+
+        assert!(inspection.report.all_identical);
+        assert_eq!(inspection.report.union_headers, vec!["姓名", "金额"]);
+        assert_eq!(inspection.preview.headers, vec!["姓名", "金额"]);
+        assert_eq!(inspection.preview.rows[0], vec!["张三", "100"]);
+        assert_eq!(inspection.preview.rows[1], vec!["李四", "200"]);
+        assert_eq!(inspection.preview.output_file_name, "别名合并.xlsx");
+        assert_eq!(inspection.files.len(), 2);
+        assert_eq!(inspection.files[0].file_name, "a.csv");
+        assert_eq!(inspection.files[0].sheets.len(), 0);
+        assert_eq!(inspection.files[0].raw_rows[0], vec!["姓名", "应收金额"]);
+
+        let dir = tempdir().unwrap();
+        let res = execute_merge(
+            vec![
+                MergeInputItem {
+                    reader: Cursor::new(csv_a.as_bytes()),
+                    file_name: "a.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+                MergeInputItem {
+                    reader: Cursor::new(csv_b.as_bytes()),
+                    file_name: "b.csv".to_string(),
+                    options: InputOptions::default(),
+                    selected_sheets: None,
+                },
+            ],
+            &cfg,
+            dir.path(),
+            "alias_m",
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let written =
+            preview_path(Path::new(&res.output_path), &InputOptions::default()).unwrap();
+        assert_eq!(
+            written.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["姓名", "金额"]
+        );
+        assert_eq!(written.rows.len(), 2);
     }
 }

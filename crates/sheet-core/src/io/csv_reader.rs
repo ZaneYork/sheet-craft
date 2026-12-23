@@ -9,6 +9,7 @@ use crate::model::{FileFormat, FileInspection, InputOptions, TableData, TablePre
 
 const SAMPLE_BYTES: usize = 64 * 1024;
 const CANDIDATE_DELIMITERS: [char; 4] = ['|', ',', '\t', ';'];
+const RAW_PREVIEW_COLS: usize = 50;
 
 /// Sniff the most plausible delimiter for a single line.
 pub fn sniff_delimiter(line: &str) -> (char, usize) {
@@ -55,7 +56,15 @@ fn plan_csv_header(lines: &[String], options: &InputOptions) -> header::HeaderLa
             if line.trim().is_empty() {
                 Vec::new()
             } else {
-                parse_single_line(line, pre_delim)
+                // 兼容“表头用逗号、数据用竖线”等混合分隔符 CSV：当主分隔符无法拆开某一行时，
+                // 回退到该行自身嗅探出的分隔符，避免把真实表头误判为整行合并的大标题。
+                let line_delim = if options.delimiter.is_none() && !line.contains(pre_delim) {
+                    let (d, cols) = sniff_delimiter(line);
+                    if cols > 1 { d } else { pre_delim }
+                } else {
+                    pre_delim
+                };
+                parse_single_line(line, line_delim)
             }
         })
         .collect();
@@ -113,8 +122,12 @@ pub fn preview_csv<R: Read + Seek>(
     reader.seek(SeekFrom::Start(0))?;
     let mut buf_reader = BufReader::new(reader);
     let preview_limit = options.preview_limit.max(1);
-    let lines_needed =
-        options.header_row_index + header::MAX_HEADER_ROWS + preview_limit + 4;
+    let lines_needed = (options.header_row_index
+        + header::AUTO_SCAN_ROWS
+        + header::MAX_HEADER_ROWS
+        + preview_limit
+        + 4)
+    .max(header::RAW_PREVIEW_ROWS);
 
     let mut raw_lines: Vec<String> = Vec::with_capacity(lines_needed.min(512));
     let mut line_buf = Vec::new();
@@ -222,6 +235,29 @@ pub fn preview_csv<R: Read + Seek>(
     let total_data_rows = raw_line_count.saturating_sub(first_data_idx);
     let columns = build_column_meta(&headers, &rows);
     let truncated = total_data_rows > rows.len();
+    let auto_header_detected = options.has_header && options.header_row_count == 0;
+    let header_notice = header::format_header_notice(
+        auto_header_detected,
+        options.header_row_index,
+        header::HeaderLayout {
+            start: header_start,
+            count: if options.has_header { header_count } else { 0 },
+        },
+    );
+    let raw_rows: Vec<Vec<String>> = raw_lines
+        .iter()
+        .take(header::RAW_PREVIEW_ROWS)
+        .map(|line| {
+            if line.is_empty() {
+                Vec::new()
+            } else {
+                parse_single_line(line, body_delim)
+                    .into_iter()
+                    .take(RAW_PREVIEW_COLS)
+                    .collect()
+            }
+        })
+        .collect();
 
     let inspection = FileInspection {
         file_name: file_name.to_string(),
@@ -229,6 +265,7 @@ pub fn preview_csv<R: Read + Seek>(
         format,
         sheets: Vec::new(),
         active_sheet: None,
+        active_sheets: Vec::new(),
         detected_encoding: Some(encoding),
         detected_delimiter: Some(body_delim),
         header_delimiter: if header_delim != body_delim {
@@ -241,6 +278,8 @@ pub fn preview_csv<R: Read + Seek>(
         has_header: options.has_header,
         header_row_index: header_start,
         header_row_count: if options.has_header { header_count } else { 0 },
+        auto_header_detected,
+        header_notice,
     };
 
     Ok(TablePreview {
@@ -248,6 +287,8 @@ pub fn preview_csv<R: Read + Seek>(
         columns,
         rows,
         truncated,
+        raw_rows,
+        raw_row_count: raw_line_count,
     })
 }
 
@@ -288,7 +329,11 @@ where
     reader.seek(SeekFrom::Start(0))?;
     let mut peek_reader = BufReader::new(&mut reader);
     let mut peek_lines = Vec::new();
-    let peek_needed = options.header_row_index + header::MAX_HEADER_ROWS + 4;
+    let peek_needed = (options.header_row_index
+        + header::AUTO_SCAN_ROWS
+        + header::MAX_HEADER_ROWS
+        + 4)
+    .max(header::RAW_PREVIEW_ROWS);
     let mut line_buf = Vec::new();
     while peek_lines.len() < peek_needed {
         line_buf.clear();
@@ -405,6 +450,171 @@ where
     Ok((header_state, emitted))
 }
 
+/// Bundle returned by `inspect_and_read_csv` so merge inspection only reads a CSV/TXT stream once.
+pub struct CsvReadBundle {
+    pub detected_header_row: usize,
+    pub detected_header_count: usize,
+    pub raw_rows: Vec<Vec<String>>,
+    pub table: TableData,
+}
+
+/// Read an entire CSV/TXT stream and capture header-detection metadata + raw leading rows in one pass.
+pub fn inspect_and_read_csv<R: Read + Seek>(
+    mut reader: R,
+    options: &InputOptions,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<CsvReadBundle> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut sample = vec![0u8; SAMPLE_BYTES];
+    let sample_n = reader.read(&mut sample)?;
+    sample.truncate(sample_n);
+    let encoding = options
+        .encoding
+        .unwrap_or_else(|| detect_encoding(&sample));
+
+    reader.seek(SeekFrom::Start(0))?;
+    let mut peek_reader = BufReader::new(&mut reader);
+    let mut peek_lines = Vec::new();
+    let peek_needed = (options.header_row_index
+        + header::AUTO_SCAN_ROWS
+        + header::MAX_HEADER_ROWS
+        + 4)
+    .max(header::RAW_PREVIEW_ROWS);
+    let mut line_buf = Vec::new();
+    while peek_lines.len() < peek_needed {
+        line_buf.clear();
+        let n = peek_reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let decoded = decode_bytes(&line_buf, encoding);
+        peek_lines.push(decoded.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
+
+    let layout = plan_csv_header(&peek_lines, options);
+    let header_start = layout.start;
+    let header_count = if options.has_header {
+        layout.count.max(1)
+    } else {
+        0
+    };
+    let header_line = peek_lines
+        .get(header_start + header_count.saturating_sub(1))
+        .map(String::as_str)
+        .unwrap_or("");
+    let first_data_idx = if options.has_header {
+        header_start + header_count
+    } else {
+        header_start
+    };
+    let first_data_line = peek_lines.get(first_data_idx).map(String::as_str);
+
+    let (header_delim, body_delim) = if let Some(user_delim) = options.delimiter {
+        if options.has_header && !header_line.is_empty() && !header_line.contains(user_delim) {
+            let (sniffed_hdr, cols) = sniff_delimiter(header_line);
+            if cols > 1 {
+                (sniffed_hdr, user_delim)
+            } else {
+                (user_delim, user_delim)
+            }
+        } else {
+            (user_delim, user_delim)
+        }
+    } else {
+        let (hdr_delim, hdr_cols) = sniff_delimiter(header_line);
+        if let Some(body_line) = first_data_line {
+            let body_matches = body_line.matches(hdr_delim).count();
+            if !body_line.is_empty() && (body_matches == 0 || (body_matches + 1) * 2 < hdr_cols) {
+                let (b_delim, b_cols) = sniff_delimiter(body_line);
+                if b_cols > 1 {
+                    (hdr_delim, b_delim)
+                } else {
+                    (hdr_delim, hdr_delim)
+                }
+            } else {
+                (hdr_delim, hdr_delim)
+            }
+        } else {
+            (hdr_delim, hdr_delim)
+        }
+    };
+
+    let raw_rows: Vec<Vec<String>> = peek_lines
+        .iter()
+        .take(header::RAW_PREVIEW_ROWS)
+        .map(|line| {
+            if line.is_empty() {
+                Vec::new()
+            } else {
+                parse_single_line(line, body_delim)
+                    .into_iter()
+                    .take(RAW_PREVIEW_COLS)
+                    .collect()
+            }
+        })
+        .collect();
+
+    let headers: Vec<String> = if options.has_header && !header_line.is_empty() {
+        let parsed_headers: Vec<Vec<String>> = (0..header_count)
+            .filter_map(|offset| peek_lines.get(header_start + offset))
+            .map(|line| parse_single_line(line, header_delim))
+            .collect();
+        let width = parsed_headers.iter().map(|r| r.len()).max().unwrap_or(0);
+        header::build_headers(&parsed_headers, width)
+    } else {
+        let col_count = first_data_line
+            .map(|l| parse_single_line(l, body_delim).len())
+            .unwrap_or(0);
+        (0..col_count).map(|i| format!("列_{}", i + 1)).collect()
+    };
+
+    let expected_cols = headers.len();
+    reader.seek(SeekFrom::Start(0))?;
+    let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
+    let mut raw_idx = 0usize;
+    let mut rows = Vec::new();
+    line_buf.clear();
+
+    loop {
+        if let Some(flag) = cancel {
+            if rows.len() % 1024 == 0 && flag.load(Ordering::Relaxed) {
+                return Err(CoreError::Cancelled);
+            }
+        }
+        line_buf.clear();
+        let n = buf_reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let current_idx = raw_idx;
+        raw_idx += 1;
+        if current_idx < first_data_idx {
+            continue;
+        }
+        let decoded = decode_bytes(&line_buf, encoding);
+        let trimmed = decoded.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parsed = parse_single_line(trimmed, body_delim);
+        if parsed.len() < expected_cols {
+            parsed.resize(expected_cols, String::new());
+        }
+        rows.push(parsed);
+    }
+
+    Ok(CsvReadBundle {
+        detected_header_row: header_start,
+        detected_header_count: if options.has_header { header_count } else { 0 },
+        raw_rows,
+        table: TableData {
+            headers,
+            rows,
+            sheet_name: None,
+        },
+    })
+}
+
 /// Read an entire CSV/TXT stream into a `TableData`.
 pub fn read_csv_table<R: Read + Seek>(
     reader: R,
@@ -462,5 +672,32 @@ mod tests {
         assert_eq!(preview.columns.len(), 3);
         assert_eq!(preview.columns[0].name, "姓名");
         assert_eq!(preview.rows[0][1], "11010519491231002X");
+        assert!(preview.inspection.auto_header_detected);
+        assert_eq!(preview.raw_row_count, 3);
+        assert_eq!(preview.raw_rows.len(), 3);
+        assert_eq!(preview.raw_rows[1], vec!["张三", "11010519491231002X", "120.5"]);
+    }
+
+    #[test]
+    fn auto_skips_preamble_and_populates_header_notice_in_csv() {
+        let content = "2026 年度汇总\n\n制表人：张三,导出日期：2026-01-01,\n姓名,部门,金额\n张三,研发,100\n";
+        let preview = preview_csv(
+            Cursor::new(content.as_bytes()),
+            "report.csv",
+            content.len() as u64,
+            FileFormat::Csv,
+            &InputOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(preview.inspection.header_row_index, 3);
+        assert_eq!(preview.inspection.header_row_count, 1);
+        assert_eq!(preview.inspection.total_rows, 1);
+        assert_eq!(preview.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["姓名", "部门", "金额"]);
+        assert_eq!(
+            preview.inspection.header_notice.as_deref(),
+            Some("已自动跳过前 3 行标题")
+        );
+        assert_eq!(preview.raw_row_count, 5);
     }
 }

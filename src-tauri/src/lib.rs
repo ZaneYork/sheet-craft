@@ -10,6 +10,7 @@ use commands::inspect::{
 use commands::ops::{
     copy_output_file_to, dry_run_split_cmd, execute_convert_cmd, execute_merge_cmd,
     execute_split_cmd, inspect_merge_cmd, open_external_url, open_output_location,
+    preview_convert_cmd, preview_split_cmd,
 };
 use commands::ops_m3::{
     execute_clean_cmd, execute_reconcile_cmd, execute_summarize_cmd, execute_validate_cmd,
@@ -74,9 +75,11 @@ pub fn run() {
             export_presets_to_path,
             import_presets_from_path,
             dry_run_split_cmd,
+            preview_split_cmd,
             execute_split_cmd,
             inspect_merge_cmd,
             execute_merge_cmd,
+            preview_convert_cmd,
             execute_convert_cmd,
             open_output_location,
             copy_output_file_to,

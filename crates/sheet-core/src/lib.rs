@@ -10,12 +10,15 @@ pub use ops::clean::{
     CaseMode, CleanConfig, CleanPreviewResult, CleanStep, DedupMode, FilterOp, MaskPreset,
     apply_clean_steps, execute_clean, preview_clean,
 };
-pub use ops::convert::{ConvertConfig, execute_convert};
+pub use ops::convert::{
+    ConvertConfig, ConvertPreviewResult, ConvertPreviewSheet, execute_convert, preview_convert,
+};
 pub use ops::date_parse::DateGranularity;
 pub use ops::merge::{
-    HeaderAlignment, MergeConfig, MergeHeaderReport, MergeInspection, MergeInputItem,
-    MergeOutputMode, MergePreviewResult, MergePreviewSheet, MergeSourceHeaderReport,
-    execute_merge, inspect_and_preview_merge, inspect_merge_sources, preview_merge,
+    HeaderAlignment, MergeConfig, MergeFileMeta, MergeHeaderReport, MergeInspection,
+    MergeInputItem, MergeOutputMode, MergePreviewResult, MergePreviewSheet,
+    MergeSourceHeaderReport, execute_merge, inspect_and_preview_merge, inspect_merge_sources,
+    preview_merge,
 };
 pub use ops::reconcile::{
     AmountCompareRule, ReconcileConfig, ReconcilePreFilter, ReconcilePreviewTable,
@@ -23,7 +26,7 @@ pub use ops::reconcile::{
 };
 pub use ops::split::{
     SplitConfig, SplitDryRunResult, SplitGroupSummary, SplitMode, SplitOutputTarget,
-    dry_run_split, execute_split,
+    SplitPreviewGroup, SplitPreviewResult, dry_run_split, execute_split, preview_split,
 };
 pub use ops::validate::{
     AggFunc, SummarizeConfig, SummarizePreviewResult, ValidateConfig, ValidatePreviewResult,
